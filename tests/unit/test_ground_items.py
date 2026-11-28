@@ -276,6 +276,10 @@ def chord(make_game, monkeypatch):
         player.hearts = 3.0
         if real_giveaway:
             player.rupees, player.bombs, player.arrows = 40, 5, 5
+            # a player's stock sword and shield are laid items too
+            # (TPlayer.cpp:6724-6820); this chord test is about the stats
+            player.sword_power = player.shield_power = 0
+            player.sword_image = player.shield_image = ""
         game.sound_calls = spy(monkeypatch, game.sound_mgr, 'play')
         game.item_adds = spy(monkeypatch, game.client, 'send_item_add')
         return game
@@ -373,3 +377,196 @@ def test_bare_a_ends_selection_even_if_selected_item_is_no_longer_available(chor
     assert h._giveaway_item is None
     assert h.client.player.action_mode == 0
     assert not h.item_adds
+
+
+# --- the whole giveaway table (itemAvailable / loseItem) --------------------
+
+class _P:
+    """The player fields item_available / lose_item read."""
+
+    def __init__(self, **kw):
+        self.rupees = self.bombs = self.arrows = 0
+        self.hearts = 3.0
+        self.glove_power = self.sword_power = self.shield_power = 0
+        self.sword_image = self.shield_image = ""
+        self.status = 0
+        self.__dict__.update(kw)
+
+
+def test_weapon_items_are_never_available():
+    # TPlayer.cpp:6709-6716
+    rich = _P(rupees=500, bombs=50, arrows=50)
+    for index in (7, 8, 11, 12, 20, 21, 22, 23):
+        assert not gi.item_available(index, rich)
+        assert gi.lose_item(rich, index) == frozenset()
+
+
+def test_glove_items_step_the_glove_down():
+    p = _P(glove_power=3)
+    assert gi.item_available(16, p) and not gi.item_available(6, p)
+    assert gi.lose_item(p, 16) == {'glove_power'} and p.glove_power == 2
+    assert gi.item_available(6, p)
+    assert gi.lose_item(p, 6) == {'glove_power'} and p.glove_power == 1
+    assert not gi.item_available(6, p)
+
+
+@pytest.mark.parametrize("item,power,prefix,after", [
+    (13, 2, "sword", 1), (18, 3, "sword", 2), (14, 4, "sword", 3)])
+def test_sword_upgrades_step_down_to_the_stock_image(item, power, prefix, after):
+    p = _P(sword_power=power, sword_image=f"{prefix}{power}.png")
+    assert gi.item_available(item, p)
+    assert gi.lose_item(p, item) == {'sword'}
+    assert (p.sword_power, p.sword_image) == (after, f"sword{after}.png")
+
+
+@pytest.mark.parametrize("item,power,after", [(15, 2, 1), (17, 3, 2)])
+def test_shield_upgrades_step_down_to_the_stock_image(item, power, after):
+    p = _P(shield_power=power, shield_image=f"shield{power}.png")
+    assert gi.item_available(item, p)
+    assert gi.lose_item(p, item) == {'shield'}
+    assert (p.shield_power, p.shield_image) == (after, f"shield{after}.png")
+
+
+def test_plain_sword_and_shield_only_when_not_a_stock_upgrade():
+    # power 2 with the stock image is the battleaxe (13), not the sword (10)
+    stock = _P(sword_power=2, sword_image="sword2.png")
+    assert not gi.item_available(10, stock) and gi.item_available(13, stock)
+    # power 1 is always the plain sword; a custom image is too
+    assert gi.item_available(10, _P(sword_power=1, sword_image="sword1.png"))
+    assert gi.item_available(10, _P(sword_power=3, sword_image="mine.png"))
+    assert not gi.item_available(10, _P(sword_power=1, sword_image=""))
+    assert gi.item_available(9, _P(shield_power=1, shield_image="shield1.png"))
+    assert not gi.item_available(9, _P(shield_power=2, shield_image="shield2.png"))
+    p = _P(sword_power=1, sword_image="sword1.png")
+    assert gi.lose_item(p, 10) == {'sword'}
+    assert (p.sword_power, p.sword_image) == (0, "")
+
+
+def test_spin_attack_item_clears_the_status_bit():
+    p = _P(status=0x40 | 0x04)
+    assert gi.item_available(24, p)
+    assert gi.lose_item(p, 24) == {'status'} and p.status == 0x04
+    assert not gi.item_available(24, p)
+
+
+def test_lose_item_costs_match_the_reference():
+    p = _P(rupees=130, bombs=9, arrows=7, hearts=2.0)
+    for index, expect in ((19, ('rupees', 30)), (2, ('rupees', 0)),
+                          (3, ('bombs', 4)), (4, ('arrows', 2)),
+                          (5, ('hearts', 1.0))):
+        assert gi.lose_item(p, index) == {expect[0]}
+        assert getattr(p, expect[0]) == expect[1]
+
+
+class _Pl:
+    x, y = 50.0, 50.0
+
+
+class _LayClient:
+    def __init__(self, items, stamps):
+        self._current_level_name = "a.nw"
+        self.items = items
+        self.item_stamps = stamps
+        self.item_lay_fired = {}
+        self.gmap_grid = {}
+        self.player = _Pl()
+
+
+def test_lay_event_fires_once_when_an_item_reaches_time_140():
+    c = _LayClient({"a.nw": {(10.0, 10.0): "greenrupee"}},
+                   {("a.nw", (10.0, 10.0)): 100.0})
+    assert not gi.lay_event_due(c, 100.0 + 22 * gi.TICK)
+    assert not gi.lay_event_due(c, 100.0 + 23 * gi.TICK)    # time 141
+    assert gi.lay_event_due(c, 100.0 + 24 * gi.TICK)        # time 140
+    assert not gi.lay_event_due(c, 100.0 + 24 * gi.TICK)    # same tick again
+    assert not gi.lay_event_due(c, 100.0 + 25 * gi.TICK)    # once only
+    c.items = {}
+    assert not gi.lay_event_due(c, 200.0) and not c.item_lay_fired
+
+
+def test_lay_event_fires_for_an_item_in_a_neighbouring_level():
+    c = _LayClient({"a.nw": {}, "b.nw": {(10.0, 10.0): "greenrupee"}},
+                   {("b.nw", (10.0, 10.0)): 100.0})
+    assert not gi.lay_event_due(c, 100.0 + 23 * gi.TICK)
+    assert gi.lay_event_due(c, 100.0 + 24 * gi.TICK)
+
+
+def test_lay_event_ignores_an_item_first_seen_below_140():
+    c = _LayClient({"a.nw": {(10.0, 10.0): "greenrupee"}},
+                   {("a.nw", (10.0, 10.0)): 100.0})
+    assert not gi.lay_event_due(c, 100.0 + 60 * gi.TICK)
+    assert not gi.lay_event_due(c, 100.0 + 61 * gi.TICK)
+
+
+def test_lay_event_skips_an_item_the_player_picks_up_that_tick():
+    c = _LayClient({"a.nw": {(50.0, 50.0): "greenrupee"}},
+                   {("a.nw", (50.0, 50.0)): 100.0})
+    assert not gi.lay_event_due(c, 100.0 + 23 * gi.TICK)
+    assert not gi.lay_event_due(c, 100.0 + 24 * gi.TICK)    # in reach, removed
+
+
+def test_shield_branch_has_no_negative_power_refusal():
+    assert gi.item_available(9, _P(shield_power=-1, shield_image="x.png"))
+    assert not gi.item_available(10, _P(sword_power=-1, sword_image="x.png"))
+
+
+def test_spyfire_without_a_player_context_does_nothing():
+    from pyreborn.gs1_client.host_commands_main import _GS1_MAIN_COMMANDS  # noqa: F401
+    from types import SimpleNamespace
+    from pyreborn.gs1_client.host import GS1ClientHost
+    calls = []
+    host = SimpleNamespace(rt=SimpleNamespace(client=SimpleNamespace(
+        spy_fire=lambda *a: calls.append(a))))
+    ctx = SimpleNamespace(player=None)
+    GS1ClientHost._cmd_spyfire(host, "spyfire", [2, 1], ctx, None)
+    assert calls == []
+    GS1ClientHost._cmd_spyfire(host, "spyfire", [2, 1],
+                               SimpleNamespace(player=object()), None)
+    assert calls == [(2, 1)]
+
+
+def test_lay_test_point_is_laytest_ahead():
+    assert gi.lay_test_point(10.0, 20.0, 0) == (11.5, 20.0)
+    assert gi.lay_test_point(10.0, 20.0, 3) == (13.5, 22.0)
+
+
+def test_giveaway_drop_lays_a_glove_and_sends_the_prop(make_game, monkeypatch):
+    from reborn_protocol import PLPROP
+    game = make_game(player_xy=(10.0, 10.0))
+    client, player = game.client, game.client.player
+    player.x, player.y, player.direction = 10.0, 10.0, 2
+    player.glove_power = 3
+    game._giveaway_item = 16
+    props = spy(monkeypatch, client, 'send_appearance_prop')
+    adds = spy(monkeypatch, client, 'send_item_add')
+    assert game._giveaway_drop() is True
+    assert player.glove_power == 2
+    assert props == [((PLPROP.GLOVEPOWER, 2), {})]
+    assert adds == [((10.5, 13.0, 16), {})]
+
+
+def test_giveaway_select_refuses_when_the_lay_spot_is_blocked(make_game, monkeypatch):
+    game = make_game(player_xy=(10.0, 10.0))
+    player = game.client.player
+    player.rupees = 40
+    monkeypatch.setattr(game, '_can_lay_item', lambda: False)
+    game._giveaway_select()
+    assert game._giveaway_item is None and player.action_mode != 9
+    monkeypatch.setattr(game, '_can_lay_item', lambda: True)
+    game._giveaway_select()
+    assert game._giveaway_item == 0 and player.action_mode == 9
+
+
+def test_client_tick_raises_on_item_lay_once_and_the_game_runs_the_event(make_game):
+    game = make_game(player_xy=(10.0, 10.0))
+    client = game.client
+    level = client.get_current_level_from_position()
+    client._current_level_name = level
+    seen = []
+    client.on_item_lay = lambda: seen.append(1)
+    now = client.clock.sim_now()
+    client.items = {level: {(30.0, 30.0): "greenrupee"}}
+    client.item_stamps = {(level, (30.0, 30.0)): now - 24 * gi.TICK}
+    client._tick_item_lay_event()
+    client._tick_item_lay_event()
+    assert seen == [1]

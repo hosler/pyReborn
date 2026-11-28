@@ -369,16 +369,26 @@ def build_shoot_v1(x: float, y: float, z: float, angle: float, power: int,
     (PlayerClientPackets.cpp:1329):
         gint(unused=0), gchar x, gchar y, gchar z, gchar sangle, gchar sanglez,
         gchar power, gchar ganilen + gani, gchar paramslen + params.
-    Position is in 1/8-pixel units (gchar = tile*2); z is +50 biased.
+    Position is in 8-pixel units (half tiles); z is +50 biased. The server
+    reads x/y as `8 * readGChar()` and z as `16 * (readGChar() - 50)`
+    (origin/beta4 PlayerClientPackets.cpp:1347-1349), and readGChar is the raw
+    byte minus 32 as a SIGNED char (gs2lib CString.cpp:1824-1829). So x/y/z
+    go out as value + 32 with no wrap, clamped to -32..95 (-22 is moved to -21:
+    its byte would be the packet's newline).
     angle is radians with pi/2 = up; zangle 0 (flat) goes out as byte 110.
     power is 1/44 tile per 0.05 s frame, 0..220.
     """
     def gc(v):
         return bytes([(int(v) % 224) + 32])
+    def sc(v):
+        v = max(-32, min(95, v))
+        if v == -22:                                 # byte 10 is the terminator
+            v = -21
+        return bytes([v + 32])
     power = min(max(int(power), 0), 220)
     p = bytearray()
     p += bytes([32, 32, 32])                         # gint(0): unused shoot id
-    p += gc(int(x * 2)) + gc(int(y * 2)) + gc(int(z * 16 / 16) + 50)
+    p += sc(int(x * 2)) + sc(int(y * 2)) + sc(int(z) + 50)
     p += gc(_shoot_angle_byte(angle)) + gc(_shoot_zangle_byte(zangle)) + gc(power)
     gb = gani.encode('latin-1'); pb = params.encode('latin-1')
     p += gc(len(gb)) + gb
@@ -386,48 +396,54 @@ def build_shoot_v1(x: float, y: float, z: float, angle: float, power: int,
     return bytes(p)
 
 
+def _pixel_x2(pixels: int) -> bytes:
+    """X2-form gshort: (|pixels| << 1 | sign), two 7-bit bytes + 32.
+
+    GServer-v2 PropertyPixelCoordinate::serialize (PropertySerializers.cpp,
+    origin/beta4). Range -8191..8191 pixels."""
+    pixels = max(-8191, min(8191, int(pixels)))
+    value = (-pixels << 1) | 1 if pixels < 0 else pixels << 1
+    return bytes([((value >> 7) & 0x7F) + 32, (value & 0x7F) + 32])
+
+
 def build_shoot(x: float, y: float, z: float, angle: float, power: int,
-                gani: str = "arrow", params: str = "", gravity: int = 8,
-                zangle: float = 0.0) -> bytes:
+                gani: str = "arrow", params: str = "", gravity: float = 0.0,
+                zangle: float = 0.0, map_x: int = 0, map_y: int = 0) -> bytes:
     """
     Build PLI_SHOOT2 (packet 48) - shoot a projectile.
 
-    Layout mirrors GServer-v2 msgPLI_SHOOT2 (PlayerClientPackets.cpp:1379).
+    Layout mirrors GServer-v2 msgPLI_SHOOT2 (origin/beta4
+    player/packets/PlayerClientPackets.cpp:1389-1415, upstream 85cb534c):
+        x, y, z   X2-form gshort each, LEVEL-LOCAL pixels (tiles * 16)
+        map_x, map_y  guchar each: the gmap segment (0, 0 off a gmap)
+        sangle, sanglez, power  guchar each
+        gravity   X2-form gshort, tiles * 256 (server: pixel / 256.0)
+        gani      gushort length + bytes
+        params    guchar length + bytes (the server reads to end of packet)
 
     Args:
-        x: X position in tiles
-        y: Y position in tiles
+        x: X position in LEVEL-LOCAL tiles (0..63 on a gmap segment)
+        y: Y position in LEVEL-LOCAL tiles
         z: Z height (0 for ground level)
         angle: Angle in radians (0 = right, pi/2 = up); sent as 0..220 = 0..2*pi
         power: Speed in 1/44 tile per 0.05 s frame (44 = 1 tile/frame), 0..220
         gani: Projectile animation name (default "arrow")
-        gravity: Gravity on the wire (the server stores gravity*16)
+        gravity: Gravity in tiles (the wire carries gravity * 256)
         params: Additional shoot parameters
         zangle: Vertical angle in radians (0 = flat, sent as byte 110)
+        map_x, map_y: gmap segment of the level-local position
 
     Returns:
         Packet data for PLI_SHOOT2
     """
     packet = bytearray()
 
-    # Convert tile position to pixels
-    pixel_x = int(x * 16)
-    pixel_y = int(y * 16)
-    pixel_z = int(z * 16)
+    packet += _pixel_x2(round(x * 16))
+    packet += _pixel_x2(round(y * 16))
+    packet += _pixel_x2(round(z * 16))
 
-    # Pixel positions (gushort each)
-    packet.append(((pixel_x >> 7) & 0x7F) + 32)
-    packet.append((pixel_x & 0x7F) + 32)
-
-    packet.append(((pixel_y >> 7) & 0x7F) + 32)
-    packet.append((pixel_y & 0x7F) + 32)
-
-    packet.append(((pixel_z >> 7) & 0x7F) + 32)
-    packet.append((pixel_z & 0x7F) + 32)
-
-    # Level offset x, y (gchar) - 0 for same level
-    packet.append(0 + 32)  # offset_x
-    packet.append(0 + 32)  # offset_y
+    packet.append(min(max(int(map_x), 0), 223) + 32)
+    packet.append(min(max(int(map_y), 0), 223) + 32)
 
     packet.append(_shoot_angle_byte(angle) + 32)
     packet.append(_shoot_zangle_byte(zangle) + 32)
@@ -435,8 +451,7 @@ def build_shoot(x: float, y: float, z: float, angle: float, power: int,
     # Power: GUChar up to 220 (the value+32 byte stays below 256)
     packet.append(min(max(int(power), 0), 220) + 32)
 
-    # Gravity
-    packet.append(min(max(int(gravity), 0), 127) + 32)
+    packet += _pixel_x2(round(gravity * 256))
 
     # Gani name (gushort length + string)
     gani_bytes = gani.encode('latin-1')

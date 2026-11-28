@@ -118,6 +118,9 @@ def test_giveaway_without_available_items_clears_selection_mode(selection_game):
     player = game.client.player
     player.rupees = player.bombs = player.arrows = 0
     player.hearts = 1.0
+    # the stock sword and shield are laid items too (TPlayer.cpp:6724-6820)
+    player.sword_power = player.shield_power = 0
+    player.sword_image = player.shield_image = ""
     game._giveaway_select()
     assert game._giveaway_item is None
     assert game.client.player.action_mode == 0

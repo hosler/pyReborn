@@ -23,6 +23,22 @@ MAX_CACHED_FILES = 512
 MAX_REQUESTED_FILES = 4096
 
 
+def _sends_pixel_props(version: str) -> bool:
+    """True when the version's real client reports X2/Y2 (2.30 and later).
+
+    The minor part is read as hundredths ("2.3" -> 30, "2.31" -> 31, "2.22" ->
+    22, "2.151" -> 15), the way the reference version table orders them."""
+    major, _, minor = version.partition(".")
+    if not major.isdigit():
+        return True
+    if int(major) >= 3:
+        return True
+    if int(major) < 2:
+        return False
+    digits = "".join(ch for ch in minor if ch.isdigit())
+    return int((digits + "00")[:2]) >= 30
+
+
 class StateComponent:
     """Base of every state component below.
 
@@ -110,9 +126,10 @@ class SessionState(StateComponent):
         # send the modTime"). Only the 1.x entries qualify.
         self.file_no_modtime = str(version).startswith("1.")
         # v2.30+/v6 clients report movement with hi-res X2/Y2 pixel props;
-        # classic servers only track X/Y. Keyed off the negotiated version.
-        self.use_pixel_props = not (str(version).startswith("1.")
-                                    or str(version).startswith("2."))
+        # 1.x and 2.0-2.22 send the one-byte half-tile X/Y. The reference
+        # server accepts either on any version (PlayerProps.cpp case X / case
+        # X2, "in 2.30+ clients"), so this picks what the real client sends.
+        self.use_pixel_props = _sends_pixel_props(str(version))
 
         # The server's original-client flow serves only login type
         # PLTYPE_CLIENT (versions 1.411 and 2.17 here), and sends
@@ -154,6 +171,7 @@ class SessionState(StateComponent):
         self.server_warp_notice_at = None  # monotonic time of the last blocked-warp notice
         self.hide_player_until = 0.0     # monotonic end of a hideplayer() hide
         self.hide_player_hearts = None   # hearts last seen while hidden
+        self.hide_sword_until = 0.0      # monotonic end of a hidesword() hide
         self.profiles: Dict[str, dict] = {}  # account -> profile (PLO_PROFILE)
         self.npcserver_addr: Optional[dict] = None  # PLO_NPCSERVERADDR
         self.net_cookie = ""             # PLO_SETNETCOOKIE
@@ -401,6 +419,9 @@ class EntityState(StateComponent):
         # server expires an item silently, so the client prunes `items` itself
         # (Client.expire_items). `item_clock` is injectable for tests.
         self.item_stamps: Dict[Tuple[str, Tuple[float, float]], float] = {}
+        # Items whose playerlaysitem trigger already ran (ground_items.
+        # lay_event_due): (level, spot, stamp) -> the item time last seen.
+        self.item_lay_fired: dict = {}
         # Client rebinds this to its own clock's now().
         self.item_clock: Callable[[], float] = _DEFAULT_CLOCK.sim_now
 
@@ -584,6 +605,9 @@ class Callbacks(StateComponent):
 
         # Item callback: handler(x, y, item_type, added) - added=True for spawn, False for remove
         self.on_item: Optional[Callable[[float, float, str, bool], None]] = None
+        # A ground item reached its playerlaysitem time (TServerLevel.cpp:1462,
+        # :1476); handler() takes no arguments.
+        self.on_item_lay: Optional[Callable[[], None]] = None
 
         # Private message callback: handler(from_player_id, message)
         self.on_pm: Optional[Callable[[int, str], None]] = None

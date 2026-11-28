@@ -96,12 +96,14 @@ OLD_STATE_ALIASES = {
     'has_npc_server': ('session', 'has_npc_server'),
     'hide_player_hearts': ('session', 'hide_player_hearts'),
     'hide_player_until': ('session', 'hide_player_until'),
+    'hide_sword_until': ('session', 'hide_sword_until'),
     'horses': ('entities', 'horses'),
     'hurt_animation': ('combat_state', 'hurt_animation'),
     'input_frozen': ('session', 'input_frozen'),
     'is_leader': ('level_state', 'is_leader'),
     'item_clock': ('entities', 'item_clock'),
     'item_stamps': ('entities', 'item_stamps'),
+    'item_lay_fired': ('entities', 'item_lay_fired'),
     'items': ('entities', 'items'),
     'last_server_warp': ('session', 'last_server_warp'),
     'last_server_warp_at': ('session', 'last_server_warp_at'),
@@ -146,6 +148,7 @@ OLD_STATE_ALIASES = {
     'on_horse_del': ('callbacks', 'on_horse_del'),
     'on_hurt': ('callbacks', 'on_hurt'),
     'on_item': ('callbacks', 'on_item'),
+    'on_item_lay': ('callbacks', 'on_item_lay'),
     'on_leaps': ('callbacks', 'on_leaps'),
     'on_level': ('callbacks', 'on_level'),
     'on_login_complete': ('callbacks', 'on_login_complete'),
@@ -305,7 +308,7 @@ OLD_PACKET_EXPORTS = [
 
 def test_derived_aliases_equal_old_hand_table():
     assert _STATE_ALIASES == OLD_STATE_ALIASES
-    assert len(_STATE_ALIASES) == 180
+    assert len(_STATE_ALIASES) == 183
 
 
 def test_every_alias_is_an_installed_property():

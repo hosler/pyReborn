@@ -134,6 +134,7 @@ game_tester/              # Automated QA framework
 ├── packet_coverage.py    # RC/NC packet coverage harness
 ├── version_probe.py      # Live login probe across client versions
 ├── gmap_tests.py         # GMAP coordinate-crossing suite
+├── shoot_tests.py        # Live multi-bot PLI_SHOOT/SHOOT2 relay (default run, --shoot; gmap case under --gmap)
 ├── gs2_tests.py          # GS2 bytecode transport suite
 ├── fixtures.py           # FixtureFile/provisioned_file: QA files that are removed again
 ├── tier1_tests.py        # Board modify / large files

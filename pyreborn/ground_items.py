@@ -75,6 +75,12 @@ WEAPON_GRANTS: Dict[int, str] = {
 # layd: drop offset per facing (0 up, 1 left, 2 down, 3 right).
 LAY_OFFSETS = ((0.0, -3.0), (-2.0, 0.0), (0.0, 2.0), (2.0, 0.0))
 LAY_BASE = (0.5, 1.0)
+# laytest (TInitStatics.cpp:1524-1529): the point canLayItem probes ahead of
+# the player, per facing; a wall or water there refuses the lay.
+LAY_TEST = ((1.5, 0.0), (-0.5, 2.0), (1.5, 4.0), (3.5, 2.0))
+# animateExtras raises playerlaysitem once an item's timer passes through
+# 0x8c (TServerLevel.cpp:1462): 24 ticks after it reached the client.
+LAY_EVENT_TIME = 140
 
 
 def item_time(age: float) -> int:
@@ -161,9 +167,12 @@ def walkover_absorbs(player_x: float, player_y: float,
 
 
 # --- S+A giveaway (actionMode 9) --------------------------------------------
-# Only the plain stat items are modelled; the glove/shield/sword downgrade
-# cases depend on the custom-image bookkeeping of the original and are left
-# out (they are never offered).
+# itemAvailable (TPlayer.cpp:6690-6898) and loseItem (6900-7208) cover all 25
+# items; item_available/lose_item below read and change a player object.
+# Items 7, 8, 11, 12 and 20-23 (the weapons and the full heart) are never
+# available (TPlayer.cpp:6709-6716). A laid sword or shield keeps its custom
+# image in the original (m_player_unknown177-180) for the extra's picture; the
+# client here files only the item type, so that image is not tracked.
 
 def giveaway_icon_offset(sprite_size: Tuple[int, int], chat_offset_y: float = 0.0,
                          on_horse: bool = False) -> Tuple[float, float]:
@@ -207,6 +216,153 @@ def giveaway_available(index: int, rupees: int, bombs: int, arrows: int,
 GIVEAWAY_COST = {0: ('rupees', 1), 1: ('rupees', 5), 2: ('rupees', 30),
                  19: ('rupees', 100), 3: ('bombs', 5), 4: ('arrows', 5),
                  5: ('hearts', 1.0)}
+
+
+def _starts(image: str, prefix: str) -> bool:
+    return str(image or "").startswith(prefix)
+
+
+def _plain_layable(power: int, image: str, word: str, top: int) -> bool:
+    """The sword/shield case of itemAvailable and loseItem (TPlayer.cpp:6724-
+    6820, 6919-6985): a non-empty image whose power is 1, above `top`, or
+    whose image is not the stock `<word><power>.` one. (Powers 2..top with the
+    stock image go out as the named upgrade items 13/14/15/17/18 instead.)"""
+    if not image:
+        return False
+    if power == 1 or power > top:
+        return True
+    # Only the sword branch refuses a negative power (TPlayer.cpp:6790-6795
+    # vs the shield branch :6724-6770, which has no such test).
+    if power < 0 and word == "sword":
+        return False
+    return not _starts(image, f"{word}{power}.")
+
+
+def item_available(index: int, player) -> bool:
+    """TPlayer::itemAvailable for the local player (duck-typed: rupees,
+    bombs, arrows, hearts, glove_power, sword_power/_image, shield_power/
+    _image, status)."""
+    if index == 9:
+        return _plain_layable(player.shield_power, player.shield_image,
+                              "shield", 3)
+    if index == 10:
+        return _plain_layable(player.sword_power, player.sword_image,
+                              "sword", 4)
+    if index == 6:
+        return player.glove_power == 2
+    if index == 16:
+        return player.glove_power == 3
+    for item, power, prefix in UPGRADE_ITEMS:
+        if index == item:
+            stock = prefix == "sword"
+            have = player.sword_power if stock else player.shield_power
+            img = player.sword_image if stock else player.shield_image
+            return have == power and _starts(img, f"{prefix}{power}.")
+    if index == 24:
+        return bool(int(player.status) & 0x40)
+    return giveaway_available(index, player.rupees, player.bombs,
+                              player.arrows, player.hearts)
+
+
+# (item, power it needs, image word): loseItem steps the player down
+# one power and sets the stock image (TPlayer.cpp:7080-7170).
+UPGRADE_ITEMS = ((13, 2, "sword"), (14, 4, "sword"), (18, 3, "sword"),
+                 (15, 2, "shield"), (17, 3, "shield"))
+
+
+def lose_item(player, index: int) -> frozenset:
+    """TPlayer::loseItem: take the item off the player and return the set of
+    changed fields (``rupees``, ``bombs``, ``arrows``, ``hearts``,
+    ``glove_power``, ``sword``, ``shield``, ``status``), empty when the item
+    is not available. The player object is updated in place."""
+    if not item_available(index, player):
+        return frozenset()
+    if index in GIVEAWAY_COST:
+        stat, amount = GIVEAWAY_COST[index]
+        if stat == 'hearts':
+            object.__setattr__(player, 'hearts', player.hearts - amount)
+        else:
+            setattr(player, stat, getattr(player, stat) - amount)
+        return frozenset({stat})
+    if index in (6, 16):
+        player.glove_power -= 1          # 6: 2 -> 1; 16: 3 -> 2
+        return frozenset({'glove_power'})
+    if index == 9:
+        player.shield_power, player.shield_image = 0, ""
+        return frozenset({'shield'})
+    if index == 10:
+        player.sword_power, player.sword_image = 0, ""
+        return frozenset({'sword'})
+    if index == 24:
+        player.status = int(player.status) & ~0x40
+        return frozenset({'status'})
+    for item, power, word in UPGRADE_ITEMS:
+        if index == item:
+            if word == "sword":
+                player.sword_power = power - 1
+                player.sword_image = f"sword{power - 1}.png"
+                return frozenset({'sword'})
+            player.shield_power = power - 1
+            player.shield_image = f"shield{power - 1}.png"
+            return frozenset({'shield'})
+    return frozenset()
+
+
+def _level_origin(grid, level_name):
+    from .gmap_coords import level_origin
+    return level_origin(grid, level_name)
+
+
+def lay_test_point(world_x: float, world_y: float, direction: int
+                   ) -> Tuple[float, float]:
+    """World point canLayItem probes (TPlayer.cpp:7668-7670)."""
+    dx, dy = LAY_TEST[direction & 3]
+    return world_x + dx, world_y + dy
+
+
+def lay_event_due(client, now: float) -> bool:
+    """True when some ground item, in ANY loaded level, has its timer equal
+    LAY_EVENT_TIME on this tick: the playerlaysitem trigger.
+
+    animateExtras (TServerLevel.cpp:1445-1476) runs for every level, ages each
+    extra by one and raises the event only for an extra still alive after
+    that tick whose time is exactly 0x8c; one that was removed that tick
+    (expired, or touched by the player) does not count. `client.item_lay_fired`
+    maps (level, spot, stamp) -> the time last seen, so a timer that jumps
+    over 140 between two calls still fires once, and an item first seen
+    below 140 never fires. Cost is one pass over the live items."""
+    seen = client.item_lay_fired
+    stamps = client.item_stamps
+    px, py = client.player.x, client.player.y
+    grid = getattr(client, 'gmap_grid', None)
+    now_seen = {}
+    due = False
+    for level_name, bucket in client.items.items():
+        if not isinstance(bucket, dict):
+            continue
+        ox, oy = _level_origin(grid, level_name)
+        for key in bucket:
+            stamp = stamps.get((level_name, key))
+            if stamp is None:
+                continue
+            ident = (level_name, key, stamp)
+            t = item_time(now - stamp)
+            now_seen[ident] = t
+            previous = seen.get(ident)
+            if previous is None:
+                reached = t == LAY_EVENT_TIME
+            else:
+                reached = previous > LAY_EVENT_TIME >= t
+            if not reached or t < 0:
+                continue
+            # touched this tick: animateExtras removes it before the check
+            if pickup_ready(now - stamp) and within_pickup_range(
+                    px - ox, py - oy, key[0], key[1]):
+                continue
+            due = True
+    seen.clear()
+    seen.update(now_seen)
+    return due
 
 
 def next_give_item(available: Callable[[int], bool],

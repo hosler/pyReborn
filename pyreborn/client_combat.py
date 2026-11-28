@@ -15,7 +15,7 @@ from .bushcut import (
 )
 from .explosions import (
     EXPLOSION_TICKS, board_blocks_at, bomb_crosses, cross_cells, explosion_damage, hits_player,
-    knockback,
+    knockback, spy_cells, spy_origin,
 )
 from .constants import (
     PLAYER_BODY_CENTER_X, PLAYER_BODY_CENTER_Y,
@@ -462,12 +462,14 @@ class CombatMixin:
 
     def _apply_explosion(self, x: float, y: float, radius: int, bomb_type: int,
                          owner_id: int, from_player: bool,
-                         now: Optional[float] = None):
+                         now: Optional[float] = None, cells=None):
         """scriptfun_client_addexplosion -> makeExplosion (TClient.cpp:3593-
         3620): the same chain, board and self-damage path a bomb uses.
-        x/y are world coordinates. Returns the cells."""
+        x/y are world coordinates. `cells` replaces the cross (spyfire).
+        Returns the cells."""
         now = self.clock.sim_now() if now is None else now
-        cells = cross_cells(x, y, radius)
+        if cells is None:
+            cells = cross_cells(x, y, radius)
         level = self.get_current_level_from_position()
         hit = self._explosion_cells(cells, level, now)
         if hit is not None:
@@ -493,6 +495,28 @@ class CombatMixin:
                 'tick': self.clock.tick,
             })
         emit(self, 'on_explosion', x, y, radius, power)
+
+    def make_spy_explosion(self, direction: int, radius: int, kind: int,
+                           now: Optional[float] = None):
+        """The local half of a GS1 ``spyfire radius,kind``: a one-arm line of
+        explosion cells in front of the player.
+
+        TInitStatics.cpp:3934-3948 puts the origin spyd[direction] ahead of the
+        player and calls TServerLevel::spyExplosion (TServerLevel.cpp:1654-
+        1673), which runs putExplosion on every cell with `kind` as the type.
+        Returns the cells."""
+        now = self.clock.sim_now() if now is None else now
+        x, y = spy_origin(self.player.x, self.player.y, direction)
+        cells = spy_cells(x, y, direction, radius)
+        self._apply_explosion(x, y, radius, kind, self.player.id, False,
+                              now, cells=cells)
+        for cell in cells:
+            self.active_explosions.append({
+                'x': cell.x, 'y': cell.y, 'sprite_row': cell.sprite_row,
+                'order_offset': 0.0, 'type': kind, 'time': now,
+                'tick': self.clock.tick,
+            })
+        return cells
 
     def _expire_explosions(self) -> None:
         """Drop explosion cells after their twelve ticks: the counter starts

@@ -80,6 +80,36 @@ def cross_cells(x, y, radius):
     return cells
 
 
+# TInitStatics.cpp:1153-1158 (spyd) and the two offsets added to it at
+# TInitStatics.cpp:3943-3946 (DOUBLE_00402410 = 0.5 on x, DOUBLE_004023d8 = 1.0
+# on y): where a fire spy starts, in front of the player, per facing direction
+# (0 up, 1 left, 2 down, 3 right).
+SPY_OFFSETS = ((0.0, -2.5), (-2.5, -0.8), (0.0, 1.2), (2.5, -0.8))
+SPY_ORIGIN = (0.5, 1.0)
+
+
+def spy_origin(player_x, player_y, direction):
+    """World position a spyfire starts at (TInitStatics.cpp:3943-3946)."""
+    dx, dy = SPY_OFFSETS[direction % 4]
+    return player_x + SPY_ORIGIN[0] + dx, player_y + SPY_ORIGIN[1] + dy
+
+
+def spy_cells(x, y, direction, radius):
+    """TServerLevel::spyExplosion cells (TServerLevel.cpp:1654-1673): one
+    cell at the origin, one per step up to `radius` (step = emove, two tiles,
+    sprite rows etypes[direction][1]), then the tip at `radius` steps
+    (etypes[direction][2]). Unlike cross_cells it is one arm only."""
+    direction %= 4
+    dx, dy = ARM_STEP[direction]
+    rows = ARM_SPRITE_ROWS[direction]
+    radius = int(radius)
+    cells = [ExplosionCell(x, y, rows[0])]
+    for distance in range(1, radius):
+        cells.append(ExplosionCell(x + dx * distance, y + dy * distance, rows[1]))
+    cells.append(ExplosionCell(x + dx * radius, y + dy * radius, rows[2]))
+    return cells
+
+
 def explosion_sprite(sprite_row):
     return EXPLOSION_SPRITES[sprite_row][0]  # TServerLevel.cpp:1607
 

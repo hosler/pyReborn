@@ -412,6 +412,25 @@ class MainCommandsMixin:
         if rt.on_putexplosion:
             rt.on_putexplosion(power, radius, x, y)
 
+    @_gs1_command(_GS1_MAIN_COMMANDS, "spyfire")
+    def _cmd_spyfire(self, name, args, ctx, imgs):
+        # spyfire radius,kind: TInitStatics.cpp:3934-3952 (see
+        # Client.spy_fire for the cells and the PLI_FIRESPY byte).
+        # The reference returns early without an action NPC or action player
+        # (:3936-3937). The context carries the player (always the local one,
+        # so the send-only-for-the-active-player test always holds) but no
+        # separate "action NPC" for a weapon program, so only the player is
+        # tested here.
+        if getattr(ctx, "player", None) is None:
+            return
+        spy = getattr(self.rt.client, "spy_fire", None)
+        if spy is None or len(args) < 2:
+            return _FALL_THROUGH
+        try:
+            spy(int(to_num(args[0])), int(to_num(args[1])))
+        except Exception:
+            log_swallowed(logger)
+
     @_gs1_command(_GS1_MAIN_COMMANDS, "removeexplo")
     def _cmd_removeexplo(self, name, args, ctx, imgs):
         # removeexplo index -- drop explos[index]. Purely local: there is no
@@ -783,6 +802,14 @@ class MainCommandsMixin:
         # hideplayer <seconds>: TInitStatics.cpp:3425-3439 (see
         # Client.hide_player for the tick conversion and clamp).
         hide = getattr(self.rt.client, "hide_player", None)
+        if hide is not None:
+            hide(to_num(args[0]) if args else 0.0)
+
+    @_gs1_command(_GS1_MAIN_COMMANDS, "hidesword")
+    def _cmd_hidesword(self, name, args, ctx, imgs):
+        # hidesword <seconds>: TInitStatics.cpp:3441-3445 (see
+        # Client.hide_sword for the tick conversion and clamp).
+        hide = getattr(self.rt.client, "hide_sword", None)
         if hide is not None:
             hide(to_num(args[0]) if args else 0.0)
 

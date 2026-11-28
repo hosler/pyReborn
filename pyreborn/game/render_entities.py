@@ -368,6 +368,7 @@ class EntityRenderMixin(
             'body_image': player.body_image or 'body.png',
             'head_image': player.head_image or 'head0.png',
             'sword_image': player.sword_image or 'sword1.png',
+            'sword_hidden': bool(int(getattr(player, 'status', 0)) & 0x20),
             'shield_image': player.shield_image or 'shield1.png',
             # Tier 2a: PLPROP_COLORS (prop 13), parsed into player.colors
             # by packets.py/player.py, drives the body palette-swap in
@@ -554,6 +555,7 @@ class EntityRenderMixin(
             'body_image': pdata.get('body_image', 'body.png'),
             'head_image': pdata.get('head_image', 'head0.png'),
             'sword_image': pdata.get('sword_image', 'sword1.png'),
+            'sword_hidden': bool(int(pdata.get('status', 0) or 0) & 0x20),
             'shield_image': pdata.get('shield_image', 'shield1.png'),
             # Tier 2a: PLPROP_COLORS (prop 13), populated by parse_other_player.
             'colors': pdata.get('colors'),

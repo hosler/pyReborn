@@ -208,6 +208,11 @@ def handle_player_props(client, data):
             and int(client.player.status) & PLSTATUS.HIDDEN):
         client.player.status = int(client.player.status) & ~PLSTATUS.HIDDEN
         client._send_appearance_prop(PLPROP.STATUS, client.player.status)
+    # Same for a leftover HIDESWORD bit (a hidesword() the session ended).
+    if ('status' in props and not client.hide_sword_until
+            and int(client.player.status) & PLSTATUS.HIDESWORD):
+        client.player.status = int(client.player.status) & ~PLSTATUS.HIDESWORD
+        client._send_appearance_prop(PLPROP.STATUS, client.player.status)
 
 
 @handles(PacketID.PLO_ITEMADD)

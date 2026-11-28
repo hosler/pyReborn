@@ -193,6 +193,17 @@ def wire_client_callbacks(game):
     def on_item(x, y, item_type, removed):
         pass
 
+    # animateExtras raises player event 6 (playerlaysitem) once an item's
+    # timer passes 0x8c (TServerLevel.cpp:1462, :1476); every script that
+    # listens for it runs, like playerenters.
+    def on_item_lay():
+        gs1 = game.gs1
+        if gs1 is not None:
+            try:
+                gs1.trigger_event('playerlaysitem')
+            except Exception:
+                log_swallowed(logger)
+
     def on_explosion(x, y, radius, power):
         game._start_camera_shake(*_wire_to_world(x, y))
 
@@ -486,6 +497,7 @@ def wire_client_callbacks(game):
     game.client.on_del_player = on_del_player
     game.client.on_hurt = on_hurt
     game.client.on_item = on_item
+    game.client.on_item_lay = on_item_lay
     game.client.on_explosion = on_explosion
     game.client.on_bush_cut = on_bush_cut
     game.client.on_leaps = on_leaps

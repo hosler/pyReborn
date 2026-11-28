@@ -417,6 +417,7 @@ class WarpMixin:
         self._reset_file_transfer_state(full_reset=False)
         self.items.clear()
         self.item_stamps.clear()
+        self.item_lay_fired.clear()
         self.baddies.clear()
         self.horses.clear()
         # The server sends a level's layers only with a fresh board, so keep

@@ -87,6 +87,14 @@ def run_multi_bot_tests(host: str, port: int, num_bots: int,
     finally:
         test.disconnect_all()
 
+    # Live shoot relay: its own bots (some speak 2.22), after the shared ones
+    # have logged out.
+    from game_tester.shoot_tests import run_shoot_tests
+    print("\n[SHOOT TESTS]")
+    for r in run_shoot_tests(host, port):
+        reporter.add_result(r.name, r.passed, r.duration, r.details, r.issues)
+        reporter.print_result(r)
+
     return True
 
 
@@ -178,6 +186,8 @@ Examples:
                        help="Run only single-bot tests")
     parser.add_argument("--multi", action="store_true",
                        help="Run only multi-bot tests")
+    parser.add_argument("--shoot", action="store_true",
+                       help="Run only the live multi-bot shoot scenarios")
     parser.add_argument("--explore", type=float, default=None,
                        help="Run explorer AI for N seconds (e.g., --explore 60)")
     parser.add_argument("--gs2-explore", type=float, default=None,
@@ -381,6 +391,8 @@ Examples:
         reporter = TestReporter("Game Tester - GMAP")
         reporter.set_config(host=f"{args.host}:{args.port}", bots=2, mode="gmap")
         gresults = run_gmap_tests(host=args.host, port=args.port)
+        from game_tester.shoot_tests import run_shoot_tests
+        gresults += run_shoot_tests(host=args.host, port=args.port, gmap=True)
         for r in gresults:
             reporter.add_result(r.name, r.passed, r.duration, r.details, r.issues)
             reporter.print_result(r)
@@ -388,6 +400,19 @@ Examples:
         if args.report:
             reporter.save_json(f"{args.report}_gmap.json")
         sys.exit(0 if all(r.passed for r in gresults) else 1)
+
+    # Shoot scenarios standalone.
+    if args.shoot:
+        from game_tester.shoot_tests import run_shoot_tests
+        print("\n[SHOOT TESTS]")
+        reporter = TestReporter("Game Tester - Shoot")
+        reporter.set_config(host=f"{args.host}:{args.port}", bots=2, mode="shoot")
+        sresults = run_shoot_tests(host=args.host, port=args.port)
+        for r in sresults:
+            reporter.add_result(r.name, r.passed, r.duration, r.details, r.issues)
+            reporter.print_result(r)
+        reporter.print_summary()
+        sys.exit(0 if all(r.passed for r in sresults) else 1)
 
     # Tier1 suite runs standalone (own bot lifecycle).
     if args.tier1:

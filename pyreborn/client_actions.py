@@ -7,7 +7,7 @@ import math
 from typing import Optional
 
 from reborn_protocol import BDMODE, BDPROP, PLPROP, PLSTATUS
-from reborn_protocol.coords import local_coord, world_to_local
+from reborn_protocol.coords import local_coord, segment_at, world_to_local
 
 from .client_callbacks import emit
 from .constants import BOMB_FUSE_TIME
@@ -259,7 +259,8 @@ class ActionsMixin:
             direction: 0=up, 1=left, 2=down, 3=right (default: player direction)
             speed: Projectile power, 1/44 tile per 0.05 s (0-220, default 3)
             gani: Projectile animation name (default "arrow")
-            gravity: Gravity effect (0 for flat shot, 8 for arc)
+            gravity: Gravity in tiles (0 for a flat shot); the wire carries
+                gravity * 256
             params: Projectile param string (GS1 shoot params. The receiver reads
                 them via #p(n) in an actionprojectile2 handler)
 
@@ -292,9 +293,14 @@ class ActionsMixin:
             data = build_shoot_v1(self.player.x, self.player.y, 0,
                                   angle, speed, gani, params)
             return self._protocol.send_packet(PacketID.PLI_SHOOT, data)
+        # SHOOT2 position is level-local pixels plus the gmap segment
+        # (GServer-v2 msgPLI_SHOOT2, origin/beta4).
+        map_x, map_y = segment_at(self.player.x, self.player.y)
+        local_x, local_y = world_to_local(self.player.x, self.player.y)
         data = build_shoot(
-            self.player.x, self.player.y, 0,
-            angle, speed, gani, params, gravity
+            local_x, local_y, 0,
+            angle, speed, gani, params, gravity,
+            map_x=map_x, map_y=map_y,
         )
         return self._protocol.send_packet(PacketID.PLI_SHOOT2, data)
 
@@ -382,6 +388,50 @@ class ActionsMixin:
         status = int(self.player.status)
         if status & PLSTATUS.HIDDEN:
             self.player.status = status & ~PLSTATUS.HIDDEN
+            if notify:
+                self._send_appearance_prop(PLPROP.STATUS, self.player.status)
+
+    def hide_sword(self, seconds: float) -> bool:
+        """Hide the local player's sword for `seconds` (the ``hidesword``
+        builtin).
+
+        TInitStatics.cpp:3441-3445 stores ``clamp(seconds, 0, 10) * 60 + 0.5``
+        ticks (the same conversion as hideplayer, :3425-3433) and
+        TPlayer.cpp:7305-7306 counts it down once per timer tick. While the
+        count is not negative the client reports STATUS bit 0x20
+        (TPlayer.cpp:2717-2718) and draws the sword hidden
+        (TPlayer.cpp:3945). Unlike hideplayer, damage does not end it.
+        Returns True when the status change was sent."""
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return False
+        if seconds != seconds:      # NaN clamps like the C++ comparisons: 0
+            seconds = 0.0
+        seconds = max(0.0, min(self.HIDE_PLAYER_MAX_SECONDS, seconds))
+        ticks = int(seconds * self.HIDE_PLAYER_TICKS_PER_SECOND + 0.5)
+        # hidden while the counter is >= 0, so n ticks hide for n + 1 ticks
+        self.hide_sword_until = (
+            self.clock.sim_now() + (ticks + 1) / self.HIDE_PLAYER_TICKS_PER_SECOND)
+        status = int(self.player.status)
+        if status & PLSTATUS.HIDESWORD:
+            return False
+        self.player.status = status | PLSTATUS.HIDESWORD
+        return self._send_appearance_prop(PLPROP.STATUS, self.player.status)
+
+    def _tick_hide_sword(self) -> None:
+        """End a hidesword() on expiry."""
+        if not self.clock.passed(self.hide_sword_until):
+            return
+        self._clear_hide_sword(notify=True)
+
+    def _clear_hide_sword(self, notify: bool = False) -> None:
+        """Drop a pending hidesword() and the local HIDESWORD bit
+        (TPlayer.cpp:5601 resets the counter on a start-level load)."""
+        self.hide_sword_until = 0.0
+        status = int(self.player.status)
+        if status & PLSTATUS.HIDESWORD:
+            self.player.status = status & ~PLSTATUS.HIDESWORD
             if notify:
                 self._send_appearance_prop(PLPROP.STATUS, self.player.status)
 
@@ -846,6 +896,28 @@ class ActionsMixin:
             return False
         data = build_explosion_add(radius, *world_to_local(x, y), power)
         return self._protocol.send_packet(PacketID.PLI_EXPLOSION, data)
+
+    #: PLI_FIRESPY carries ``radius << 3 | kind`` in one GCHAR, so radius
+    #: runs 0..27 and kind 0..7 before the byte would pass 223 (our clamp: the
+    #: reference casts unchecked, TClient.cpp:763-776).
+    SPY_FIRE_MAX_RADIUS = 27
+
+    def spy_fire(self, radius: int, kind: int) -> bool:
+        """GS1 ``spyfire radius,kind``: run the fire spy locally and tell the
+        server so it relays PLO_FIRESPY to the level.
+
+        TInitStatics.cpp:3934-3952: spyExplosion in front of the player
+        (make_spy_explosion), then TClient::sendFireSpying writes one GCHAR
+        ``kind + radius * 8`` as PLI_FIRESPY (TClient.cpp:763-776; the server
+        side is msgPLI_FIRESPY, power = low three bits, length = the rest).
+        Returns True when the packet was sent."""
+        radius = max(0, min(self.SPY_FIRE_MAX_RADIUS, int(radius)))
+        kind = max(0, min(7, int(kind)))
+        self.make_spy_explosion(self.player.direction, radius, kind)
+        if not self.connected or not self._authenticated:
+            return False
+        data = PacketBuilder().write_gchar(kind + radius * 8).build()
+        return self._protocol.send_packet(PacketID.PLI_FIRESPY, data)
 
     def send_item_add(self, x: float, y: float, item_id: int) -> bool:
         """Drop a level item (PLI_ITEMADD and GS1 lay/lay2). The server relays a

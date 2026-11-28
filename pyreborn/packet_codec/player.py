@@ -336,33 +336,47 @@ def _parse_weapon_add_structured(data: bytes):
 def parse_shoot(data: bytes, v2: bool) -> dict:
     """Parse a relayed projectile (PLO_SHOOT=175 v1 / PLO_SHOOT2=191 v2).
 
-    Wire format mirrors GServer-v2 ShootPacketWrapper::constructShootV1/V2,
-    prefixed by the shooter id (gshort). We only need the gani + the GS1 shoot
-    params (the CSV string set by setshootparams), which a receiving weapon reads
-    via #p(n) in an actionprojectile2 handler.
+    Wire format mirrors GServer-v2 ShootPacketWrapper::constructShootV1/V2
+    (origin/beta4 Player.cpp:239-282, after upstream 85cb534c), prefixed by the
+    shooter id (gshort). We only need the gani + the GS1 shoot params (the CSV
+    string set by setshootparams), which a receiving weapon reads via #p(n) in
+    an actionprojectile2 handler.
 
-    x/y are normalized to tiles for both variants: v1 writes (pixels%1024)/8
-    (half-tile units, Player.cpp:243-244) while v2 writes raw pixel gshorts
-    (Player.cpp:259-260) — dividing by 2 vs 16 respectively puts both in tiles.
+    v2 layout: x, y, z as X2-form gshorts (|pixels|<<1 | sign, LEVEL-LOCAL
+    pixels), gmapx, gmapy gchar (gmap segment), sangle, sanglez, power gchar,
+    gravity as an X2-form gshort (tiles * 256), gani as gchar len + bytes,
+    params as gchar len + bytes. x/y are returned in level-local tiles for
+    both variants (v1 writes localPixels/8, i.e. half-tile units, so /2; v2
+    pixels/16); map_x/map_y carry the segment for v2.
 
-    Returns {shooter, gani, params, x, y, sangle, sanglez, power}. params is
-    the raw CSV string; sangle/sanglez/power are the raw wire bytes (sangle
-    0..220 = 0..2*pi with pi/2 up, sanglez 110 = flat, power 1/44 tile per frame).
+    Returns {shooter, gani, params, x, y, sangle, sanglez, power} plus, for
+    v2, map_x, map_y and gravity (tiles). params is the raw CSV string;
+    sangle/sanglez/power are the raw wire bytes (sangle 0..220 = 0..2*pi with
+    pi/2 up, sanglez 110 = flat, power 1/44 tile per frame).
     """
     try:
         r = PacketReader(data)
         shooter = r.read_gshort()        # >> (short) m_id
+        extra = {}
         if v2:
-            x = r.read_gshort(); y = r.read_gshort(); _z = r.read_gshort()
-            r.read_byte(); r.read_byte()                 # offsetx/offsety (+32)
+            x = r.read_position2(); y = r.read_position2()   # tiles (pixels/16)
+            r.read_position2()                           # z (pixels, unused here)
+            map_x = r.read_gchar(); map_y = r.read_gchar()
             sangle = r.read_gchar(); sanglez = r.read_gchar()
-            power = r.read_gchar(); _gravity = r.read_gchar()
-            gani = r.read_gstring_short()                # gshort len + gani
-            x /= 16.0
-            y /= 16.0
+            power = r.read_gchar()
+            gravity = r.read_position2() / 16.0   # wire pixels/256 = tiles
+            gani = r.read_gstring()                      # gchar len + gani
+            extra = {'map_x': map_x, 'map_y': map_y, 'gravity': gravity}
         else:
             r.read_gint3()                               # GInt source
+            # The server writes local pixels/8 through a clamping UNSIGNED
+            # gchar (value as unsigned char, capped at 223; gs2lib
+            # CString.cpp:1723-1728). A negative position therefore arrives
+            # as 255-or-so (value 129..223 here) and its size is lost: a
+            # legacy client cannot receive negatives, so read those as 0.
             x = r.read_gchar(); y = r.read_gchar(); r.read_gchar()  # x,y,z
+            x = x if x <= 127 else 0
+            y = y if y <= 127 else 0
             sangle = r.read_gchar(); sanglez = r.read_gchar()
             power = r.read_gchar()
             gani = r.read_gstring()                      # gchar len + gani
@@ -371,7 +385,7 @@ def parse_shoot(data: bytes, v2: bool) -> dict:
         params = r.read_gstring()                        # gchar len + params (CSV)
         return {'shooter': shooter, 'gani': gani, 'params': params,
                 'x': x, 'y': y,
-                'sangle': sangle, 'sanglez': sanglez, 'power': power}
+                'sangle': sangle, 'sanglez': sanglez, 'power': power, **extra}
     except Exception:
         log_swallowed(logger, level=logging.DEBUG)
         return {}

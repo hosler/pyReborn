@@ -122,6 +122,19 @@ VERSIONS = {
         client_type=ClientType.TYPE_CLIENT3,
         sends_build=True
     ),
+    # GServer-v2 gs2lib IUtil.cpp:107 (CLVER_2_31 = "GNW28015"). Login type
+    # follows the 2.22+ rule (PlayerClient.cpp handleLogin: any type other than
+    # CLIENT/CLIENT2/WEB is GEN_5), so TYPE_CLIENT3 like 2.22. The reference
+    # reads no build token for 2.x (account, password, then the identity
+    # string), so none is sent. 2.30+ clients report position as X2/Y2 pixels
+    # (PlayerProps.cpp "in 2.30+ clients"); see ClientState.use_pixel_props.
+    "2.31": VersionConfig(
+        name="2.31",
+        protocol_string="GNW28015",
+        build_string=None,
+        client_type=ClientType.TYPE_CLIENT3,
+        sends_build=False
+    ),
     "6.037": VersionConfig(
         name="6.037",
         protocol_string="G3D0311C",

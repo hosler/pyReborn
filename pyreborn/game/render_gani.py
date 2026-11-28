@@ -77,6 +77,10 @@ class GaniRenderMixin(GameHost):
             elif layer == "HEAD":
                 img = equipment.get('head_image', anim.gani.defaults.get('HEAD', 'head0.png'))
             elif layer == "SWORD":
+                # TPlayer.cpp:3945: a hidesword() timer (STATUS bit 0x20)
+                # draws the sword hidden.
+                if equipment.get('sword_hidden'):
+                    continue
                 img = equipment.get('sword_image', anim.gani.defaults.get('SWORD', 'sword1.png'))
             elif layer == "SHIELD":
                 img = equipment.get('shield_image', anim.gani.defaults.get('SHIELD', 'shield1.png'))

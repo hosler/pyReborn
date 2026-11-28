@@ -168,21 +168,31 @@ class ActionsMixin(ClockedMixin):
                 part in item_type for part in ('heart', 'key')) else "item.wav")
         return count
 
-    def _giveaway_stats(self):
+    def _can_lay_item(self) -> bool:
+        """TPlayer::canLayItem (TPlayer.cpp:7668-7676): no wall, NPC, bomb or
+        chest (players do not count) and no water at the laytest point ahead
+        of the player."""
         player = self.client.player
-        return {'rupees': player.rupees, 'bombs': player.bombs,
-                'arrows': player.arrows, 'hearts': player.hearts}
+        x, y = ground_items.lay_test_point(player.x, player.y, player.direction)
+        if self._is_blocked_at(x, y, check_players=False):
+            return False
+        return self._effective_tile_type(x, y) not in (TileType.WATER,
+                                                       TileType.LAVA)
 
     def _giveaway_select(self):
-        """S-held A press: enter / advance selection (TPlayer.cpp:6612-6687)."""
+        """S-held A press: enter / advance selection (TPlayer.cpp:6612-6687).
+
+        The first press also needs canLayItem (TPlayer.cpp:2064). The
+        enabledfeatures 0x10 gate (:2064) is not modelled: this client keeps
+        no enablefeatures mask."""
         if getattr(self.client, 'ghost_mode', 0):
             return None
-        stats = self._giveaway_stats()
+        if self._giveaway_item is None and not self._can_lay_item():
+            return None
+        player = self.client.player
 
         def available(index):
-            return ground_items.giveaway_available(
-                index, stats['rupees'], stats['bombs'], stats['arrows'],
-                stats['hearts'])
+            return ground_items.item_available(index, player)
 
         self._giveaway_item = ground_items.next_give_item(
             available, self._giveaway_item)
@@ -197,29 +207,37 @@ class ActionsMixin(ClockedMixin):
         self.sound_mgr.play("item2.wav")
 
     def _giveaway_drop(self) -> bool:
-        """Bare A press: loseItem + putExtra + PLI_ITEMADD (TPlayer.cpp:2232-2247)."""
+        """Bare A press: loseItem + putExtra + PLI_ITEMADD (TPlayer.cpp:2232-2247).
+
+        Order as in the original: the item is taken off the player first, then
+        filed at the layd offset with a 164-tick life (putExtra, :2244), which
+        sends PLI_ITEMADD, and item.wav plays."""
         if getattr(self.client, 'ghost_mode', 0):
             return False
         index = self._giveaway_item
-        if index is None or index not in ground_items.GIVEAWAY_COST:
-            return False
-        stats = self._giveaway_stats()
-        if not ground_items.giveaway_available(
-                index, stats['rupees'], stats['bombs'], stats['arrows'],
-                stats['hearts']):
+        if index is None:
             return False
         from reborn_protocol import PLPROP
         client, player = self.client, self.client.player
-        stat, amount = ground_items.GIVEAWAY_COST[index]
-        if stat == 'hearts':
-            object.__setattr__(player, 'hearts', player.hearts - amount)
-            client.send_appearance_prop(PLPROP.CURPOWER, int(player.hearts * 2))
-        else:
-            value = getattr(player, stat) - amount
-            setattr(player, stat, value)
-            prop = {'rupees': PLPROP.RUPEESCOUNT, 'bombs': PLPROP.BOMBSCOUNT,
-                    'arrows': PLPROP.ARROWSCOUNT}[stat]
-            client.send_appearance_prop(prop, value)
+        changed = ground_items.lose_item(player, index)
+        if not changed:
+            return False
+        stat_props = {'rupees': PLPROP.RUPEESCOUNT, 'bombs': PLPROP.BOMBSCOUNT,
+                      'arrows': PLPROP.ARROWSCOUNT,
+                      'glove_power': PLPROP.GLOVEPOWER}
+        for name in sorted(changed):
+            if name == 'hearts':
+                client.send_appearance_prop(PLPROP.CURPOWER, int(player.hearts * 2))
+            elif name in stat_props:
+                client.send_appearance_prop(stat_props[name], getattr(player, name))
+            elif name == 'sword':
+                client.send_appearance_prop(PLPROP.SWORDPOWER, self._power_wire(
+                    player.sword_power, player.sword_image, "sword"))
+            elif name == 'shield':
+                client.send_appearance_prop(PLPROP.SHIELDPOWER, self._power_wire(
+                    player.shield_power, player.shield_image, "shield"))
+            elif name == 'status':
+                client.send_appearance_prop(PLPROP.STATUS, int(player.status))
         local_x, local_y = world_to_local(player.x, player.y)
         x, y = ground_items.drop_position(local_x, local_y, player.direction)
         level_name = client.get_current_level_from_position()
@@ -229,6 +247,16 @@ class ActionsMixin(ClockedMixin):
         player.action_mode = 0
         self.sound_mgr.play("item.wav")
         return True
+
+    @staticmethod
+    def _power_wire(power: int, image: str, word: str):
+        """SWORDPOWER/SHIELDPOWER value: a bare power while the image is the
+        stock one for it (the server fills it in), else (power, image)."""
+        if not image:
+            return int(power)
+        if 1 <= power <= 4 and image == f"{word}{power}.png":
+            return int(power)
+        return (int(power), image)
 
     def _open_chest_sign(self, level_name: str, cx: int, cy: int) -> bool:
         """A chest's sign index opens that level sign as a modal sign and stops

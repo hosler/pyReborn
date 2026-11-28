@@ -168,6 +168,7 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
             'server_warp_declined_until', 'server_warp_offers',
             'server_warp_notice_at')
         self._clear_hide_player()
+        self._clear_hide_sword()
         self._last_self_props = None
         # The visited-level store describes ONE session: the new server has
         # no record of what we hold, so a stale mod time would make it send
@@ -178,7 +179,7 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
         self.level_state.level_layers.clear()
         self._npc_cache.clear()
         # a new session must not age (or delete) old items
-        self.entities.reset('items', 'item_stamps')
+        self.entities.reset('items', 'item_stamps', 'item_lay_fired')
         self.instrumentation.reset('prop_parse_diagnostics')
         if self.gs2_host is not None:
             self.gs2_host.reset_session()
@@ -203,6 +204,7 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
         if self.gs2_host is not None:
             self.gs2_host.reset_session()
         self._clear_hide_player(notify=True)
+        self._clear_hide_sword(notify=True)
         # An explicit disconnect never fires on_disconnect (that hook reports
         # the server or the network ending the session), and a later socket
         # event from the closing transport must stay silent too.
@@ -389,11 +391,14 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
         from .npc_movement import tick_moves
         tick_moves(self)
         self.expire_items()
+        self._tick_item_lay_event()
         self._tick_sword_attack()
         self._tick_arrow_sims()
         self._tick_bomb_sims()
         if self.hide_player_until:
             self._tick_hide_player()
+        if self.hide_sword_until:
+            self._tick_hide_sword()
         self._expire_explosions()
         self.player.tick_emoticon()
 
@@ -574,6 +579,13 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
                 if level_name == self._current_level_name:
                     self.send_item_del(x, y)
         return expired
+
+    def _tick_item_lay_event(self) -> None:
+        """Raise `on_item_lay` when a ground item reaches its playerlaysitem
+        time (animateExtras, TServerLevel.cpp:1462, :1475-1476)."""
+        from . import ground_items
+        if self.items and ground_items.lay_event_due(self, self.item_clock()):
+            emit(self, 'on_item_lay')
 
     def remove_item_local(self, level_name: str, x: float, y: float) -> Optional[str]:
         """Forget one ground item and its expiry stamp; return its type or None.
