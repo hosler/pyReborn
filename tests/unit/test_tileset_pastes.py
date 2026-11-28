@@ -104,7 +104,10 @@ def test_non_aligned_pastes_use_sheet_pixel_offsets_and_level_prefix():
     assert _pixel(manager, 96, 5) == (10, 20, 30, 255)
 
 
-def test_same_position_paste_replaces_and_alpha_blends_over_base():
+def test_same_position_paste_replaces_the_earlier_definition():
+    """AddTileDefinition (TTiles.cpp:235-252) deletes the same prefix + x + y,
+    and getTileBitmapAndPos (TTiles.cpp:633-667) draws a covered cell from the
+    overlay alone: its alpha does NOT blend over the base sheet."""
     sprites = SpriteManager([])
     sprites.sheet_cache["dustynewpics1.png"] = _sheet((0, 0, 100, 255))
 
@@ -119,10 +122,94 @@ def test_same_position_paste_replaces_and_alpha_blends_over_base():
     manager.set_tiledef("opaque.png", "", 0, 0)
     manager.set_tiledef("translucent.png", "", 0, 0)
 
-    pixel = _pixel(manager, 0, 0)
-    assert pixel.r < 110
-    assert pixel.g >= 99
-    assert pixel.b == 50
+    assert manager.tiledefs == [("translucent.png", "", 0, 0)]
+    assert _pixel(manager, 0, 0) == (0, 200, 0, 128)
+
+
+def test_overlay_cell_is_drawn_from_the_overlay_not_blended_over_the_base():
+    sprites = SpriteManager([])
+    sprites.sheet_cache["dustynewpics1.png"] = _sheet((0, 0, 100, 255))
+    hole = pygame.Surface((16, 16), pygame.SRCALPHA)
+    hole.fill((0, 0, 0, 0))
+    sprites.sheet_cache["hole.png"] = hole
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("hole.png", "", 16, 0)
+
+    assert _pixel(manager, 1, 0) == (0, 0, 0, 0)
+    assert _pixel(manager, 0, 0) == (0, 0, 100, 255)
+
+
+def test_partly_covered_cell_keeps_the_base_sheet():
+    """The reference redirects only a cell the overlay wholly contains."""
+    sprites = SpriteManager([])
+    sprites.sheet_cache["dustynewpics1.png"] = _sheet((0, 0, 100, 255))
+    odd = pygame.Surface((16, 16), pygame.SRCALPHA)
+    odd.fill((200, 0, 0, 255))
+    sprites.sheet_cache["odd.png"] = odd
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("odd.png", "", 8, 0)       # straddles cells 0 and 1
+
+    assert _pixel(manager, 0, 0) == (0, 0, 100, 255)
+    assert _pixel(manager, 1, 0) == (0, 0, 100, 255)
+
+
+def test_longest_prefix_shadows_the_shorter_one_at_the_same_position():
+    """UpdateTempTiles (TTiles.cpp:374-470)."""
+    sprites = SpriteManager([])
+    sprites.sheet_cache["dustynewpics1.png"] = _sheet((0, 0, 100, 255))
+    for name, color in (("general.png", (200, 0, 0, 255)),
+                        ("special.png", (0, 200, 0, 255))):
+        surface = pygame.Surface((16, 16), pygame.SRCALPHA)
+        surface.fill(color)
+        sprites.sheet_cache[name] = surface
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("general.png", "zl", 0, 0)
+    manager.set_tiledef("special.png", "zlttp", 0, 0)
+
+    manager.set_current_level("zlttp_house.nw")
+    assert _pixel(manager, 0, 0) == (0, 200, 0, 255)
+    manager.set_current_level("zlother.nw")
+    assert _pixel(manager, 0, 0) == (200, 0, 0, 255)
+
+
+def test_smaller_overlay_wins_a_shared_cell_only_when_smaller_both_ways():
+    sprites = SpriteManager([])
+    sprites.sheet_cache["dustynewpics1.png"] = _sheet((0, 0, 100, 255))
+    big = pygame.Surface((32, 32), pygame.SRCALPHA)
+    big.fill((200, 0, 0, 255))
+    small = pygame.Surface((16, 16), pygame.SRCALPHA)
+    small.fill((0, 200, 0, 255))
+    sprites.sheet_cache["big.png"] = big
+    sprites.sheet_cache["small.png"] = small
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("big.png", "", 0, 0)
+    manager.set_tiledef("small.png", "", 16, 16)
+
+    assert _pixel(manager, 0, 0) == (200, 0, 0, 255)
+    assert _pixel(manager, 1, 1) == (0, 200, 0, 255)
+
+
+def test_overlay_beyond_the_base_sheet_extends_the_tileset():
+    sprites = SpriteManager([])
+    base = pygame.Surface((512, 512), pygame.SRCALPHA)
+    base.fill((0, 0, 100, 255))
+    sprites.sheet_cache["dustynewpics1.png"] = base
+    far = pygame.Surface((16, 16), pygame.SRCALPHA)
+    far.fill((200, 0, 0, 255))
+    sprites.sheet_cache["far.png"] = far
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("far.png", "", 1728, 0)
+
+    assert _pixel(manager, 108, 0) == (200, 0, 0, 255)
+    assert _pixel(manager, 0, 0) == (0, 0, 100, 255)
+
+
+def test_prefix_and_level_use_the_lower_case_file_name():
+    manager = TilesetManager(SpriteManager([]))
+    manager.set_tiledef("a.png", "Dir/Zlttp", 0, 0)
+    assert manager.tiledefs[0][1] == "zlttp"
+    manager.set_current_level("Levels\\ZLTTP_a.nw")
+    assert manager.current_level == "zlttp_a.nw"
 
 
 def test_aligned_column_pastes_preserve_legacy_layout():
@@ -142,3 +229,19 @@ def test_aligned_column_pastes_preserve_legacy_layout():
             block * 20, block * 20 + 1, block * 20 + 2, 255)
         assert _pixel(manager, block * 16 + 15, 31) == (
             block * 20, block * 20 + 1, block * 20 + 2, 255)
+
+
+def test_overlay_over_an_opaque_base_without_colorkey_is_not_blended():
+    """A base with neither per-pixel alpha nor a colorkey cannot clear a cell;
+    it is converted to an alpha surface first, so the overlay's transparency
+    shows what lies under the tile, not the base."""
+    sprites = SpriteManager([])
+    base = pygame.Surface((2048, 512))              # no SRCALPHA, no colorkey
+    base.fill((0, 0, 100))
+    sprites.sheet_cache["dustynewpics1.png"] = base
+    hole = pygame.Surface((16, 16), pygame.SRCALPHA)
+    hole.fill((0, 0, 0, 0))
+    sprites.sheet_cache["hole.png"] = hole
+    manager = TilesetManager(sprites)
+    manager.set_tiledef("hole.png", "", 0, 0)
+    assert _pixel(manager, 0, 0)[3] == 0

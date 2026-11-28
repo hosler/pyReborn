@@ -54,3 +54,19 @@ def test_lindexof_takes_item_before_list():
     assert state['found'] == 1
     assert state['missing'] == -1
     assert state['reversed'] == -1
+
+
+# Reference quattroplay/src/unsorted.cpp:244-346 parseMessageCodes: 'g' is the
+# player's guild (the tag inside the nickname); '#6', '#b' and lowercase '#k'
+# are not in its switch.
+def test_message_code_g_is_the_guild_from_the_nickname():
+    client = Client('localhost', 14900)
+    client.npcs[1] = {}
+    client.player.nickname = 'Hero (Coder)'
+    runtime = ClientGS1(client)
+    runtime.load_script('npc_1', 'message #g;', npc_id=1)
+    runtime.trigger_npc_event(1, 'created')
+    assert client.npcs[1]['message'] == 'Coder'
+    client.player.nickname = 'Plain'
+    runtime.trigger_npc_event(1, 'created')
+    assert client.npcs[1]['message'] == ''

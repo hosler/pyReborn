@@ -588,8 +588,19 @@ def _chk_playerarrows(env):
 
 
 def _chk_playerrupees(env):
-    _expect(env.client.player.rupees == 50,
-            f"playerrupees=50 updates player rupee count (got {env.client.player.rupees})")
+    # The script write reaches the player AND the wire (PLPROP_RUPEESCOUNT).
+    # The stored count is not asserted after the settle: with an NPC server
+    # the reference refuses a client's gralats write and sends the account's
+    # count back (PlayerProps.cpp:247-258, SETPROP_RETURN_REVERT), which the
+    # fixture server (serverside on) does, so the count is the server's again.
+    from reborn_protocol.constants import PLI
+    from reborn_protocol.props import PLAYER_PROPS, decode_value
+    sent = []
+    for pid, data in env.wire:
+        if pid == PLI.PLAYERPROPS and data[:1] == bytes([3 + 32]):
+            sent.append(decode_value(PLAYER_PROPS[3], data, 1)[0])
+    _expect(50 in sent,
+            f"playerrupees=50 sends PLPROP_RUPEESCOUNT 50 (sent {sent!r})")
 
 
 def _chk_setimg(env):

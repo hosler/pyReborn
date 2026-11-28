@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from .registry import _GS2_ENGINE_METHODS, _gs2_builtin
 
@@ -14,7 +15,7 @@ class HostEngineMixin:
     def _engine_getchild(self, vm, name, args, obj):
         # Find/GetChild/SetActive chains only require non-null traversal;
         # GetChild returns a stable child and SetActive records the flag.
-        return obj.get(f"child{int(to_num(args[0])) if args else 0}")
+        return obj.get(f"child{to_int32(to_num(args[0])) if args else 0}")
 
     @_gs2_builtin(_GS2_ENGINE_METHODS, "setactive")
     def _engine_setactive(self, vm, name, args, obj):

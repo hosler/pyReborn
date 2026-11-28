@@ -259,6 +259,10 @@ def _parse_with_colors_retry(run_once, colors_len: int,
 # Packet Parsers
 # =============================================================================
 
+# Largest count the three-byte prop 3 carries; larger counts need prop 83.
+RUPEES_PROP3_MAX = (1 << 21) - 1
+RUPEES_MAX = 999_999_999
+
 _PLAYER_STREAM = StreamPolicy(
     table=_CARRY_PLAYER_PROPS, max_prop_id=83, require_ascending=True,
     ascending_exempt=frozenset({50}), check_alignment=True,
@@ -311,6 +315,10 @@ _SELF_PROP_HANDLERS = {
     # FourPlay/quattroplay/src/TServerPlayer.cpp:1877-1904.
     45: lambda props, value: props.update(z=value) if value <= 170 else None,
     80: _set_z2,
+    # GRALATS2: the same count as prop 3 in a five-byte form, up to
+    # 999,999,999 (GServer-v2 PlayerProps.cpp:1118-1129). It follows prop 3
+    # in the stream, so a server that sends both leaves the wider value.
+    83: _set('rupees'),
     78: _set('x'),
     79: _set('y'),
     **_gattrib_handlers(),

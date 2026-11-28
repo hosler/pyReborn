@@ -20,12 +20,16 @@ def parse_hurt_player(data: bytes) -> dict:
 
     reader = PacketReader(data)
     player_id = reader.read_gshort()
-    # hurtdx/hurtdy are SIGNED gchars (GServer-v2 msgPLI_HURTPLAYER relays
-    # readGChar() verbatim); the unsigned reader clamps left/up knockback to
-    # 0, which hurt_vector() then turns into the (1, 0) default - victims
-    # flew toward the attacker.
-    hurt_dx = (reader.read_byte() - 32) if reader.has_data() else 0
-    hurt_dy = (reader.read_byte() - 32) if reader.has_data() else 0
+    # hurtdx/hurtdy are signed: the unsigned gchar reader would clamp
+    # left/up knockback to 0, which hurt_vector() turns into the (1, 0)
+    # default (victims flew toward the attacker).
+    # The real client reads them as byte - 0x60, then scales by 1/16 tile
+    # (TClient.cpp:5303-5304, TClient_indatahandler_PLO_HURTPLAYER). The
+    # reference server writes dx*16 + 64 as a gchar, i.e. the byte is
+    # dx*16 + 0x60 (Server.cpp:1997-2001). The value kept here is that
+    # signed count of 1/16 tiles.
+    hurt_dx = (reader.read_byte() - 0x60) if reader.has_data() else 0
+    hurt_dy = (reader.read_byte() - 0x60) if reader.has_data() else 0
     power = reader.read_gchar() if reader.has_data() else 0
     npc_id = reader.read_gint3() if reader.has_data() else 0
 
@@ -321,14 +325,12 @@ def build_attack_player(victim_id: int, hurt_dx: int, hurt_dy: int,
     packet.append(((victim_id >> 7) & 0x7F) + 32)
     packet.append((victim_id & 0x7F) + 32)
 
-    # hurt_dx (gchar) - knockback direction, clamped to valid range
-    # gchar encoding: value + 32, where value should be in -32 to 95
-    dx_clamped = max(-32, min(95, hurt_dx))
-    packet.append(dx_clamped + 32)
-
-    # hurt_dy (gchar)
-    dy_clamped = max(-32, min(95, hurt_dy))
-    packet.append(dy_clamped + 32)
+    # hurt_dx / hurt_dy: signed counts of 1/16 tile. The reference client
+    # sends (d + 4) * 16 clamped to 0..128, plus 0x20 (TClient.cpp:1515-1560);
+    # the server relays the bytes unchanged (msgPLI_HURTPLAYER) and the
+    # receiving client reads byte - 0x60.
+    packet.append(max(0, min(128, int(hurt_dx) + 64)) + 32)
+    packet.append(max(0, min(128, int(hurt_dy) + 64)) + 32)
 
     # power (guchar) - damage in half-hearts
     packet.append(int(damage * 2) + 32)
@@ -1333,13 +1335,17 @@ def parse_server_warp(data: bytes) -> dict:
     """
     raw = data.decode('latin-1', errors='replace')
     tokens = _guntokenize(raw)
+    field_count = len(tokens)
     tokens += [''] * (4 - len(tokens))
     try:
         port = int(tokens[3])
     except ValueError:
         port = 0
+    # The reference client splits the payload on commas only (CSV with quotes,
+    # TStringList::SetCommaText2) and drops it unless more than 3 fields
+    # arrive (TServerList.cpp handleServerWarp); `field_count` carries that.
     return {'raw': raw, 'name': tokens[0], 'display_name': tokens[1],
-            'host': tokens[2], 'port': port}
+            'host': tokens[2], 'port': port, 'field_count': field_count}
 
 
 def _clean_server_text(value, limit: int = 64) -> str:
@@ -1358,6 +1364,8 @@ def validate_server_warp_target(info) -> Optional[dict]:
     """
     if not isinstance(info, dict):
         return None
+    if info.get('field_count', 4) < 4:
+        return None     # the reference ignores a payload of 3 fields or fewer
     host = info.get('host')
     port = info.get('port')
     if not isinstance(host, str) or not host or len(host) > 253:

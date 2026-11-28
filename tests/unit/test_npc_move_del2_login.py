@@ -195,9 +195,11 @@ class TestClientHandlesLoginComplete:
 # they only appear in Player.cpp's packet-name enum table).
 # =============================================================================
 
-def test_npcaction_and_ghosttext_intentionally_unhandled():
+def test_npcaction_intentionally_unhandled_and_ghosttext_handled():
     assert int(PacketID.PLO_NPCSETSCRIPT) not in HANDLED_PLO_IDS
-    assert int(PacketID.PLO_GHOSTTEXT) not in HANDLED_PLO_IDS
+    # handlers/server_misc.py handles 173 now (a client the server never sends
+    # it to still follows the reference enum).
+    assert int(PacketID.PLO_GHOSTTEXT) in HANDLED_PLO_IDS
 
 
 def test_serverlist_connected_190_is_a_registered_noop():

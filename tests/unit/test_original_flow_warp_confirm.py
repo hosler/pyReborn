@@ -1,6 +1,6 @@
 """A requested warp on the original-client flow is confirmed by its PLAYERWARP.
 
-The original flow (login type PLTYPE_CLIENT: 1.411, 2.17) sends PLO_LEVELNAME
+The original flow (login type PLTYPE_CLIENT with a token at or below 1.41: PlayerLogin.cpp isOriginalClient) sends PLO_LEVELNAME
 only for the first level (GServer-v2 server/src/player/PlayerClientOriginal.cpp:158-160),
 so the warp packet is the only confirmation of a warp the client requested.
 """
@@ -24,7 +24,7 @@ class _Stub:
 
 
 def _client():
-    client = Client("localhost", 14900, version="2.17")
+    client = Client("localhost", 14900, version="1.411")
     client._protocol = _Stub()
     client._authenticated = True
     client._handle_packet(PacketID.PLO_LEVELNAME, b"a.nw")

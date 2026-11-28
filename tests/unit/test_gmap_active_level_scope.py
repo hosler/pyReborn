@@ -253,10 +253,10 @@ def _item_then_explosion(client):
 
 
 def test_an_original_flow_session_follows_its_warp_without_level_name():
-    """The original-client flow (login type PLTYPE_CLIENT: 1.411, 2.17) sends
+    """The original-client flow (login type PLTYPE_CLIENT, token at or below 1.41) sends
     PLO_LEVELNAME once (PlayerClientOriginal.cpp:158-160). The warp names the
     level, so items, explosions and the own level name follow it."""
-    for version in ("1.411", "2.17"):
+    for version in ("1.411", "1.33"):
         client = _enter_first_level(version)
         assert client._current_level_name == "first.nw"
         client._handle_packet(PacketID.PLO_PLAYERWARP, _g(20, 20) + b"second.nw")

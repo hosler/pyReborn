@@ -234,6 +234,12 @@ def wire_client_callbacks(game):
         if text:
             game.chat.append(f"[server] {text}")
 
+    def on_admin_message(title: str, text: str):
+        """PLO_RC_ADMINMESSAGE: a server notice, shown in the chat log the way
+        the start message is (title first when the server sent one)."""
+        body = f"{title}: {text}" if title else text
+        game.chat.seq += append_start_message(game.chat.messages, body)
+
     def on_start_message(text: str):
         """Put up to five non-empty initial-message lines in chat."""
         game.chat.seq += append_start_message(game.chat.messages, text)
@@ -432,28 +438,19 @@ def wire_client_callbacks(game):
         if obj is not None:
             game.other_thrown_objects.append(obj)
 
-    # PLO_FIRESPY - a GS1 firespy/fireball effect from another player's
-    # weapon script. Like PLO_THROWCARRIED, the payload is just the owner
-    # + power/length (see packets.parse_firespy); feed it into the same
-    # active_projectiles pipeline as a local bow shot, tagged 'firespy' so
-    # render_effects picks the fireball gani/fallback color instead of
-    # the arrow's.
+    # PLO_FIRESPY - another player's GS1 firespy. The reference runs the same
+    # spyExplosion the local spyfire does, from the owner's position and
+    # facing (TClient.cpp:3753-3772): radius = power >> 3, type = power % 8,
+    # both already split by packets.parse_firespy.
     def on_firespy(info):
         owner = game.client.players.get(info.get('owner_id'))
         if not owner:
             return
-        direction = owner.get('direction', 2) or 2
-        speed = 10.0
-        dx_map = {0: 0, 1: -speed, 2: 0, 3: speed}
-        dy_map = {0: -speed, 1: 0, 2: speed, 3: 0}
-        x, y = owner.get('x', 0.0), owner.get('y', 0.0)
-        game.active_projectiles.append({
-            'x': x, 'y': y,
-            'dx': dx_map.get(direction, 0), 'dy': dy_map.get(direction, 0),
-            'time': game.clock.sim_now(), 'direction': direction, 'gani': 'firespy',
-            'max_distance': max(1.0, float(info.get('length', 1) or 1)),
-            'start_x': x, 'start_y': y,
-        })
+        direction = owner.get('direction', 2)
+        owner = dict(owner, id=info.get('owner_id'))
+        game.client.make_spy_explosion(
+            2 if direction is None else direction,
+            info.get('length', 0), info.get('power', 0), owner=owner)
 
     # TClient.cpp:3168-3175: pushaway replaces hurtFly's vector without
     # starting another hurt action or changing HP/immunity.
@@ -516,6 +513,8 @@ def wire_client_callbacks(game):
         game.client.on_board_layer = on_board_layer
     if hasattr(game.client, 'on_server_text'):
         game.client.on_server_text = on_server_text
+    if hasattr(game.client, 'on_admin_message'):
+        game.client.on_admin_message = on_admin_message
     if hasattr(game.client, 'on_start_message'):
         game.client.on_start_message = on_start_message
     if hasattr(game.client, 'on_rpg_window'):

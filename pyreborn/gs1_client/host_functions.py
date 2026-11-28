@@ -356,6 +356,11 @@ class FunctionsMixin:
                 return to_str(getattr(player, "nickname", ""))
             if code == "#c":
                 return to_str(getattr(player, "chat", ""))
+            if code == "#g":
+                # parseMessageCodes' 'g' arm (quattroplay/src/unsorted.cpp:
+                # 244-346): the player's guild, the tag inside the nickname.
+                from ..gs2_client.objects_player import _guild_from_nick
+                return _guild_from_nick(getattr(player, "nickname", ""))
         pk = _pcode(code)            # #P1..#P30 player gattrib (room slot list)
         if pk is not None:
             ai = int(pk[1:])
@@ -383,13 +388,10 @@ class FunctionsMixin:
                 return to_str(others[idx - 1].get(f"gattrib{ai}", ""))
             return ""
         if code == "#L":
-            # The SOURCE NPC's level, not the player's — an NPC's script (e.g.
-            # a control-NPC or one on a different gmap segment) should report
-            # where IT lives. npc['_level'] is set from PLO_NPCPROPS; fall back
-            # to the player's level when the NPC has none (weapon scripts).
-            if isinstance(npc, dict) and npc.get("_level"):
-                return to_str(npc["_level"])
-            # Weapon scripts (no NPC): the player's CURRENT level. Prefer
+            # The PLAYER's level, whichever script asks (parseMessageCodes
+            # case 'L' -> player->levelname, quattroplay/src/unsorted.cpp:
+            # 309-311). An NPC on another gmap segment still reports the
+            # segment the player stands on. Prefer
             # _current_level_name — it is what the script-reload machinery
             # keys on, so a post-warp playerenters is guaranteed to see the
             # level it is being (re)run for. client.level (= player.level)

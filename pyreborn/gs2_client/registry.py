@@ -7,8 +7,10 @@ from typing import Dict
 from ..gs1_client import PLAYER_ATTR
 from reborn_protocol.gs2 import casefold as gs2_casefold
 import logging
+import math
 from reborn_protocol.gs2 import to_bool
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from ..logutil import log_swallowed
 
@@ -311,13 +313,22 @@ def _gs2_object(*names):
     return register
 
 
+def floor_int32(value: float) -> int:
+    """`floor()` then the reference's `static_cast<int>`: inf / NaN / a value
+    outside int32 yield INT_MIN instead of raising (see to_int32)."""
+    try:
+        return to_int32(float(math.floor(value)))
+    except (ValueError, OverflowError):
+        return -0x80000000
+
+
 def _set_selected_weapon(rt2: "ClientGS2", key: str, value: Any) -> bool:
     """selectedweapon / selectedsword writes, bounds-checked exactly as
     propfun_gsfunctionsclient_selectedweapon_w does (quattroplay/src/
     TInitStatics.cpp:2662-2668, and :2645-2654 for the sword): a negative
     index, or one past the end of the weapon array, is IGNORED -- and setting
     either one adopts the other when that one is still unselected."""
-    index = int(to_num(value))
+    index = to_int32(to_num(value))
     weapons = getattr(rt2.client, "weapons", {}) or {}
     if index < 0 or index >= len(weapons):
         return True

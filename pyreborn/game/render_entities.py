@@ -10,6 +10,7 @@ from ..alignment import alignment_color
 from ..classic_sprites import draw_sprite, swamp_index, swamp_sprite
 from ..gani import AnimationState
 from ..hurt import HURT_TICKS
+from ..features import FEATURE_CHAT, FEATURE_NICK
 from ..ground_items import GIVE_SPRITES, giveaway_icon_offset
 from ..npc_script_display import take_display, timer_text
 from ..carrying import BOMB_CODES, carry_position, carry_tiles
@@ -387,7 +388,8 @@ class EntityRenderMixin(
             self._render_carried_object(x, y, player)
 
         item = self._giveaway_item
-        if item is not None and 0 <= item < len(GIVE_SPRITES):
+        if (item is not None and 0 <= item < len(GIVE_SPRITES)
+                and self.client.can_lay_items()):
             # The custom shield branch is omitted: item 9 is never offered.
             # Preagonal/FourPlay/quattroplay/src/TPlayer.cpp:4004-4027.
             icon = draw_sprite(self.sprite_mgr, GIVE_SPRITES[item])
@@ -402,7 +404,8 @@ class EntityRenderMixin(
         # Render nickname below local player
         # Centre on the box/sprite's true horizontal centre, x+1.5 tiles
         # (24px): the sprite is 3 tiles wide, top-left anchored at x.
-        if self._local_nick_visible():
+        if (self._local_nick_visible()
+                and self.client.feature_enabled(FEATURE_NICK)):
             self._draw_nameplate(
                 # The local player is a logged-in player, so its id is > 0
                 # (TServerPlayer.cpp:957); `player.id` is not always set.
@@ -506,7 +509,8 @@ class EntityRenderMixin(
             chat_text = self.local_chat_text
             since = self.local_chat_time
             if since is not None and not self.clock.passed(since, self.chat_bubble_duration):
-                self._render_speech_bubble(anchor_x, y, chat_text)
+                if self.client.feature_enabled(FEATURE_CHAT):
+                    self._render_speech_bubble(anchor_x, y, chat_text)
             else:
                 self.local_chat_text = ""
                 # Do not erase a newer chat value installed by another path.
@@ -580,19 +584,20 @@ class EntityRenderMixin(
 
         # Render chat bubble above player (if they have chat text)
         chat_text = pdata.get('chat', '')
-        if chat_text:
+        if chat_text and self.client.feature_enabled(FEATURE_CHAT):
             self._render_speech_bubble(anchor_x, y, chat_text)
 
         # Render nickname below player
         # True horizontal centre is x+1.5 tiles (24px), same as the local
         # player (see _render_player).
-        self._draw_nameplate(
-            self._nameplate_label(
-                pdata.get('nick') or pdata.get('nickname') or '',
-                bool(pdata.get('status', 0) & 1), pid),
-            alignment_color(pdata.get('ap', 0)),
-            x + int(TILE_SIZE * 1.5),
-            self._nameplate_top(y, horse=bool(pdata.get('horse_image'))))
+        if self.client.feature_enabled(FEATURE_NICK):
+            self._draw_nameplate(
+                self._nameplate_label(
+                    pdata.get('nick') or pdata.get('nickname') or '',
+                    bool(pdata.get('status', 0) & 1), pid),
+                alignment_color(pdata.get('ap', 0)),
+                x + int(TILE_SIZE * 1.5),
+                self._nameplate_top(y, horse=bool(pdata.get('horse_image'))))
         if imgs:
             self._render_npc_layers(imgs, over=True)
 
@@ -957,6 +962,7 @@ class EntityRenderMixin(
         # NPCs, so they get no label. y: see _nameplate_top.
         nickname = npc.get('nickname')
         if (is_character and nickname and nick_anchor
+                and self.client.feature_enabled(FEATURE_NICK)
                 and (gani_name or '').lower() not in _NICK_HIDING_GANIS):
             self._draw_nameplate(nickname, alignment_color(npc.get('ap', 50)),
                                  x + int(TILE_SIZE * 1.5),
@@ -968,7 +974,8 @@ class EntityRenderMixin(
         # Render NPC chat bubble if active (and not timed out)
         if npc_id in self.npc_chat_texts:
             text, chat_time = self.npc_chat_texts[npc_id]
-            if not self.clock.passed(chat_time, self.chat_bubble_duration):
+            if (not self.clock.passed(chat_time, self.chat_bubble_duration)
+                    and self.client.feature_enabled(FEATURE_CHAT)):
                 self._render_speech_bubble(x, y, text)
 
     def _render_npc_script_overlays(self, npc, x, y, nick_anchor):

@@ -70,8 +70,9 @@ def _build_plo_hurtplayer(attacker_id, damage_half_hearts, hurt_dx=0, hurt_dy=0)
     format: {GSHORT attacker_id}{GCHAR hurtdx}{GCHAR hurtdy}{GCHAR power}."""
     b = PacketBuilder()
     b.write_gshort(attacker_id)
-    b.write_gchar(hurt_dx)
-    b.write_gchar(hurt_dy)
+    # The knockback bytes are count + 0x60 (client: byte - 0x60).
+    b.write_gchar(hurt_dx + 64)
+    b.write_gchar(hurt_dy + 64)
     b.write_gchar(damage_half_hearts)
     return b.build()
 

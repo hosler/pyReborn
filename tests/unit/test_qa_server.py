@@ -692,3 +692,23 @@ def test_run_with_staff_restarts_a_live_server_that_lacks_it(managed, tmp_path):
     again = qa.ensure("r", 14903, fresh=True, staff=["qastaff"])
     assert again["pid"] == record["pid"]
     assert qa.main(["stop", "r"]) == 0
+
+
+def test_staged_world_carries_every_server_folder_of_its_source(tmp_path, monkeypatch):
+    (tmp_path / "state").mkdir()
+    monkeypatch.setenv("PYREBORN_QA_SERVERS_DIR", str(tmp_path / "state"))
+    source = tmp_path / "src"
+    for name in qa.COPIED_DIRS + qa.LINKED_DIRS + ("world",):
+        (source / name).mkdir(parents=True)
+    (source / "scripts" / "Class.txt").write_text("// class\n")
+    (source / "gani" / "a.gani").write_text("GANI0001\n")
+    config = tmp_path / "serveroptions.txt"
+    config.write_text("serverport = 1\n")
+    staged = qa._prepare_world("stage", source, config)
+    # Classes are staged (a missing scripts/ logs "0 class(es)").
+    assert (staged / "scripts" / "Class.txt").read_text() == "// class\n"
+    for name in qa.COPIED_DIRS:
+        assert (staged / name).is_dir() and not (staged / name).is_symlink()
+    for name in qa.LINKED_DIRS:
+        assert (staged / name).is_symlink()
+    assert "scripts" in qa.COPIED_DIRS

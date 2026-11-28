@@ -6,7 +6,7 @@ sword hits"):
    NPCs/baddies, respecting hidden/dontblock NPCs.
 2. `keypressed` event + the keydown() control-function indices it relies on.
 3. `washit` reacting to both the sword-hit path and `hitobjects`.
-4. `#L` resolving to the SOURCE NPC's level, not the player's.
+4. `#L` resolving to the PLAYER's level, not the source NPC's.
 5. The `visible` flag being readable (not just written by hide/show/destroy).
 6. New builtin flags backed by real client state: carrying/carriesbush/
    carriesstone/carriesvase, playerswimming, playeronhorse, weaponsenabled,
@@ -275,16 +275,20 @@ class TestVisibleFlag:
 
 
 class TestLevelMessageCode:
-    def test_uses_npc_level_not_player_level(self):
+    # parseMessageCodes case 'L' is player->levelname (quattroplay/src/
+    # unsorted.cpp:309-311): the NPC's own level never enters into it.
+    def test_uses_player_level_not_npc_level(self):
         c = Client("localhost", 14900)
-        c.player.level = "playerlevel.nw"
-        c.npcs[1] = {'x': 0.0, 'y': 0.0, '_level': 'npclevel.nw'}
+        c._current_level_name = "playerseg.nw"
+        c.player.level = "playerseg.nw"
+        # An NPC on the neighbouring gmap segment.
+        c.npcs[1] = {'x': 0.0, 'y': 0.0, '_level': 'neighbourseg.nw'}
         gs1 = ClientGS1(c)
         gs1.load_script('npc_1', "if (created) { setstring this.lvl,#L; }", npc_id=1)
         gs1.trigger_npc_event(1, 'created')
-        assert _this(gs1, 'npc_1')['lvl'] == 'npclevel.nw'
+        assert _this(gs1, 'npc_1')['lvl'] == 'playerseg.nw'
 
-    def test_falls_back_to_player_level_without_npc_level(self):
+    def test_player_level_without_npc_level(self):
         c = Client("localhost", 14900)
         c.player.level = "playerlevel.nw"
         c.npcs[1] = {'x': 0.0, 'y': 0.0}

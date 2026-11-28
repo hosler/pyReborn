@@ -219,6 +219,17 @@ def _launch(checkout, config, log):
         env=dict(os.environ, PYGSERVER_QA="1", PYTHONDONTWRITEBYTECODE="1"))
 
 
+# Server folders a staged root takes from its source. Copied: the server
+# reads or writes them (a copy keeps the checkout clean); `npcs` and
+# `weapons` always exist, empty when the source has none. `scripts` holds the
+# GS2 classes (an absent one logs "0 class(es)" and class tests fail).
+COPIED_DIRS = ("npcs", "weapons", "scripts", "execscripts", "guilds",
+               "translations", "documents", "tools")
+# Linked: read-only client assets.
+LINKED_DIRS = ("images", "gani", "sounds", "bodies", "heads", "swords",
+               "shields", "hats")
+
+
 def _prepare_world(name, source, config, content=None):
     """Prepare a private server root, retaining source content and options.
 
@@ -244,13 +255,13 @@ def _prepare_world(name, source, config, content=None):
     (server / "world").symlink_to(levels, target_is_directory=True)
     root = Path(content).resolve() if content is not None else (
         source if levels != source else None)
-    for name in ("npcs", "weapons"):
+    for name in COPIED_DIRS:
         if root is not None and (root / name).is_dir():
             shutil.copytree(root / name, server / name,
                             ignore=shutil.ignore_patterns("__pycache__"))
         else:
             (server / name).mkdir()
-    for name in ("images", "gani", "sounds", "bodies", "heads", "swords", "shields", "hats"):
+    for name in LINKED_DIRS:
         if root is not None and (root / name).is_dir():
             (server / name).symlink_to(root / name, target_is_directory=True)
     return server

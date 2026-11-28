@@ -102,3 +102,34 @@ def test_spyfire_wire_byte_matches_the_server_split():
     (payload,) = _sent(client, PacketID.PLI_FIRESPY)
     value = payload[0] - 32
     assert (value & 7, value >> 3) == (6, 5)
+
+
+# -- incoming PLO_FIRESPY ----------------------------------------------------
+
+from .test_lift_oracle import game  # noqa: F401,E402
+
+
+def test_incoming_firespy_makes_the_spy_explosion_cells_not_a_projectile(game):
+    """TClient.cpp:3753-3772: the other player's position + facing, radius =
+    power >> 3, type = power % 8; the old fireball projectile is gone."""
+    game.client.players[8] = {'x': 20.0, 'y': 12.0, 'direction': 3}
+    game.active_projectiles.clear()
+    game.client.on_firespy({'owner_id': 8, 'power': 1, 'length': 2})
+    x0, y0 = spy_origin(20.0, 12.0, 3)
+    assert [(e['x'], e['y'], e['sprite_row']) for e in game.client.active_explosions] == [
+        (x0, y0, 2), (x0 + 2, y0, 7), (x0 + 4, y0, 8)]
+    assert all(e['type'] == 1 for e in game.client.active_explosions)
+    assert game.active_projectiles == []
+
+
+def test_incoming_firespy_from_an_unknown_player_is_ignored(game):
+    game.client.on_firespy({'owner_id': 99, 'power': 1, 'length': 2})
+    assert not game.client.active_explosions
+
+
+def test_incoming_firespy_facing_up_is_not_defaulted_to_down(game):
+    game.client.players[8] = {'x': 20.0, 'y': 12.0, 'direction': 0}
+    game.client.on_firespy({'owner_id': 8, 'power': 0, 'length': 1})
+    x0, y0 = spy_origin(20.0, 12.0, 0)
+    assert (game.client.active_explosions[0]['x'],
+            game.client.active_explosions[0]['y']) == (x0, y0)

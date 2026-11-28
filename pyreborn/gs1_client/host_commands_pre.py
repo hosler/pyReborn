@@ -4,6 +4,8 @@ import logging
 
 from reborn_protocol.gs1.values import to_num, to_str
 
+from ..features import FEATURE_COMMANDS, apply_feature_command
+
 from ..tiletypes import selection_for, register_tiledef, remove_tiledefs
 from .board import board_update_region
 from .frame import to_level
@@ -57,6 +59,12 @@ class PreCommandsMixin:
         # real client-side state (backs the `weaponsenabled` flag), not just a
         # swallowed no-op
         self.rt.weapons_enabled = name == "enableweapons"
+
+    @_gs1_command(_GS1_PRE_COMMANDS, *FEATURE_COMMANDS)
+    def _cmd_features(self, name, args, ctx, imgs):
+        # The client feature mask (features.py).
+        apply_feature_command(self.rt.client, name,
+                              int(to_num(args[0])) if args else 0)
 
     @_gs1_command(_GS1_PRE_COMMANDS, "updateboard", "updateboard2")
     def _cmd_updateboard(self, name, args, ctx, imgs):

@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import tiletypes as _tiletypes
 from .clock import Clock
-from .protocol import VERSIONS, ClientType
+from .protocol import profile_for
 from .lru import LruCache as BoundedLRU  # noqa: F401  (client.py re-exports the name)
 
 # What an EntityState reads when no Client has rebound `item_clock`.
@@ -24,10 +24,15 @@ MAX_REQUESTED_FILES = 4096
 
 
 def _sends_pixel_props(version: str) -> bool:
-    """True when the version's real client reports X2/Y2 (2.30 and later).
+    """True when the version's real client reports X2/Y2.
 
-    The minor part is read as hundredths ("2.3" -> 30, "2.31" -> 31, "2.22" ->
+    A known profile answers from its `precise_pos` flag (not monotone: the
+    3.0 - 3.04 builds send the one-byte form). A name no profile covers falls
+    back on the reference ordering, 2.30 and later. The minor part is read as hundredths ("2.3" -> 30, "2.31" -> 31, "2.22" ->
     22, "2.151" -> 15), the way the reference version table orders them."""
+    profile = profile_for(version)
+    if profile is not None:
+        return profile.precise_pos
     major, _, minor = version.partition(".")
     if not major.isdigit():
         return True
@@ -112,6 +117,32 @@ class SessionState(StateComponent):
     def _default_args(cls) -> tuple:
         return ("2.22",)
 
+    def apply_version(self, version: str) -> None:
+        """Set every field derived from the version profile (a re-login under
+        another profile calls this again)."""
+        profile = profile_for(str(version))
+        self.colors_len = profile.colors_width if profile else 5
+        # Clients older than 2.1 receive PLO_FILE without the 5-byte modtime
+        # header (GServer Player.cpp sendFile: "Older client versions didn't
+        # send the modTime"): every build below 2.1.
+        self.file_no_modtime = (not profile.file_modtime if profile
+                                else str(version).startswith("1."))
+        # 1 = PLI_SHOOT, 2 = PLI_SHOOT2: the reference sends the v1 packet to
+        # versions below 5.07 (PlayerClientPackets.cpp msgPLI_SHOOT).
+        self.shoot_version = (profile.shoot_version if profile
+                              else (1 if str(version).startswith("2.") else 2))
+        # v2.30+/v6 clients report movement with hi-res X2/Y2 pixel props;
+        # 1.x and 2.0-2.22 send the one-byte half-tile X/Y. The reference
+        # server accepts either on any version (PlayerProps.cpp case X / case
+        # X2, "in 2.30+ clients"), so this picks what the real client sends.
+        self.use_pixel_props = _sends_pixel_props(str(version))
+
+        # The server's original-client flow serves only a PLTYPE_CLIENT login
+        # whose token is 1.41 or older (PlayerLogin.cpp isOriginalClient); it
+        # sends PLO_LEVELNAME only for the first level
+        # (PlayerClientOriginal.cpp:158-160).
+        self.original_flow = bool(profile and profile.original_client)
+
     def __init__(self, version: str):
         self._ctor_args = (version,)
         # PLPROP_COLORS width PRIOR: 5, the reference default. The width is a
@@ -120,23 +151,7 @@ class SessionState(StateComponent):
         # force is colors_width.colors_len_in_force(): PLO_NEWWORLDMODE (177)
         # decides, else the session's parse evidence, else this prior. A wrong
         # width misaligns the whole player-props packet.
-        self.colors_len = 5
-        # Clients older than 2.1 receive PLO_FILE without the 5-byte modtime
-        # header (GServer Player.cpp sendFile: "Older client versions didn't
-        # send the modTime"). Only the 1.x entries qualify.
-        self.file_no_modtime = str(version).startswith("1.")
-        # v2.30+/v6 clients report movement with hi-res X2/Y2 pixel props;
-        # 1.x and 2.0-2.22 send the one-byte half-tile X/Y. The reference
-        # server accepts either on any version (PlayerProps.cpp case X / case
-        # X2, "in 2.30+ clients"), so this picks what the real client sends.
-        self.use_pixel_props = _sends_pixel_props(str(version))
-
-        # The server's original-client flow serves only login type
-        # PLTYPE_CLIENT (versions 1.411 and 2.17 here), and sends
-        # PLO_LEVELNAME only for the first level (GServer-v2
-        # PlayerLogin.cpp:68-69, PlayerClientOriginal.cpp:158-160).
-        self.original_flow = VERSIONS[version].client_type is ClientType.TYPE_CLIENT \
-            if version in VERSIONS else False
+        self.apply_version(version)
 
         # Authentication state
         self.authenticated = False
@@ -191,6 +206,24 @@ class SessionState(StateComponent):
         self.server_signature = 0           # PLO_SIGNATURE
         self.disconnect_reason = ""         # last PLO_DISCMESSAGE text (e.g. login reject)
         self.ghost_icon = False             # PLO_GHOSTICON
+        # Client feature mask (TServerPlayer enabledFeatures). Not a packet
+        # field: the engine sets it to ALL_FEATURES when a player is built
+        # (TPlayer.cpp:5572, TServerPlayer.cpp:238) and scripts change it with
+        # enablefeatures() / disablemap() / disablepause() / ... See
+        # features.py for the bits and `can_lay_items`.
+        self.enabled_features = 0xFFFF
+        # PLO_SERVEROPTIONS (198): GINT5 bit mask, cleared per session
+        # (TClient.cpp:5583). Unrelated to enabled_features.
+        self.server_options = 0
+        # Level for which PLI_ENTERLEVEL (46) was last sent; reset per session
+        # (client_actions._announce_level_entry).
+        self.entered_level_sent = ""
+        self.admin_messages: List[Tuple[str, str]] = []  # PLO_RC_ADMINMESSAGE (title, text), newest last
+        self.upgrade_url = ""               # PLO_UPGRADEURL (text, shown beside a disconnect)
+        self.ghost_text = ""                # PLO_GHOSTTEXT (shown only in ghost mode)
+        self.no_udp_players: set = set()    # PLO_PLAYERNOUDP ids toggled out of the nearby list
+        self.file_decrypt_keys: Dict[str, Tuple[int, int, int]] = {}  # PLO_FILEDECRYPTKEY: file -> (purpose, x1, x2)
+        self.ping_value = 0                 # PLO_PING type 1: last stored value
 
 
 class LevelState(StateComponent):
@@ -658,6 +691,19 @@ class Callbacks(StateComponent):
 
         # Board layer callback: handler(layer, x, y, tiles) - extra level layer
         self.on_board_layer: Optional[Callable[[int, int, int, bytes], None]] = None
+
+        # Admin message (PLO 35): handler(title, text).
+        self.on_admin_message: Optional[Callable[[str, str], None]] = None
+        # Ghost text (PLO 173): handler(text). Upgrade URL (PLO 169): handler(url).
+        self.on_ghost_text: Optional[Callable[[str], None]] = None
+        self.on_upgrade_url: Optional[Callable[[str], None]] = None
+        # Requests the client never acts on by itself (the embedder decides):
+        # screenshot (PLO 184) handler(filename), http download (PLO 109)
+        # handler(local_file, url), file decrypt key (PLO 104)
+        # handler(file, purpose, x1, x2).
+        self.on_screenshot_request: Optional[Callable[[str], None]] = None
+        self.on_http_download: Optional[Callable[[str, str], None]] = None
+        self.on_file_decrypt_key: Optional[Callable[[str, int, int, int], None]] = None
 
         # Ghost mode callback: handler(enabled) - ghost/spectator mode toggled
         self.on_ghost_mode: Optional[Callable[[int], None]] = None

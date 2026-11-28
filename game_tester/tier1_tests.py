@@ -135,6 +135,9 @@ def test_large_file_transfer(bot: GameBot) -> TestResult:
         return TestResult("large_file_transfer", False, time.time() - start,
                           f"fixture not served: {unprovisioned}", issues)
 
+    # A warm download cache would satisfy has_file()/get_file() without the
+    # server sending a byte.
+    bot.client._invalidate_cached_file(BIGFILE_NAME)
     bot.client.request_file(BIGFILE_NAME)
     deadline = time.time() + 15.0
     while time.time() < deadline and not bot.client.has_file(BIGFILE_NAME):

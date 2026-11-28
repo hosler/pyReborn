@@ -6,7 +6,7 @@ from reborn_protocol.gs2 import GS2Object
 import math
 from reborn_protocol.gs2 import to_num
 from reborn_protocol.gs2 import to_str
-from .registry import is_gui_control, _GS2_ANY, _gs2_builtin
+from .registry import floor_int32, is_gui_control, _GS2_ANY, _gs2_builtin
 
 class HostAnyMixin:
 
@@ -85,7 +85,7 @@ class HostAnyMixin:
         # bare form too, since content reaches level objects both ways.
         if len(args) < 2:
             return -1.0
-        tx, ty = math.floor(to_num(args[0])), math.floor(to_num(args[1]))
+        tx, ty = floor_int32(to_num(args[0])), floor_int32(to_num(args[1]))
         found = self.rt2.level_object_positions(name)
         for index, (ox, oy) in enumerate(found):
             if math.floor(ox) == tx and math.floor(oy) == ty:

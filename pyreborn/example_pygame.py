@@ -76,7 +76,8 @@ def session_client(host, port, version, frame_tick=None) -> Client:
     (TServerList::handleServerWarp, TServerList.cpp:132-167, hands the move
     to the StartScript_Connector script and does not touch it), so the
     caller passes that value as ``frame_tick``."""
-    client = Client(host, port, version=version)
+    # A user picked this server, so a version refusal may retry as an allowed build.
+    client = Client(host, port, version=version, auto_version=True)
     if frame_tick is not None:
         client.clock.set_frame_tick(frame_tick)
     return client

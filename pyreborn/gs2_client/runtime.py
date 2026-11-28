@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from ..gs1_client import board_world_dims
 from ..clock import Clock
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from .helpers import _csv_unflatten, _image_size, _is_admin_guild
 from .host import GS2ClientHost
@@ -563,7 +564,7 @@ class ClientGS2:
         # forces isadmin false (:1949-1951); otherwise isadmin is the
         # staff-guild rule over the nick-derived guild (TServerPlayer.cpp:
         # 342-347).
-        flags = int(to_num(get("playerlist_flags", 0) or 0))
+        flags = to_int32(to_num(get("playerlist_flags", 0) or 0))
         item.set("isexternal", 1.0 if flags & 1 else 0.0)
         item.set("ischannel", 1.0 if flags & 2 else 0.0)
         item.set("ischanneluser", 1.0 if flags & 4 else 0.0)
@@ -2261,7 +2262,7 @@ class ClientGS2:
             return
         snap = (round(float(getattr(p, "x", 0.0)), 3),
                 round(float(getattr(p, "y", 0.0)), 3),
-                int(to_num(getattr(p, "direction", 0))))
+                to_int32(to_num(getattr(p, "direction", 0))))
         if snap == self._pos_sync_last:
             return
         if getattr(client, "position_matches_wire", False):

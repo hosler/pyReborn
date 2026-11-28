@@ -304,6 +304,10 @@ def dump():
 #     warp (the reference client's hop: TClient.cpp:1354-1382,
 #     TPlayer.cpp:7794-7811, :2457-2468). The two half-tile steps of the
 #     crossing tick merge into that one packet (seam_left: 63.5, the second).
+#   seam_right, seam_left, seam_down, seam_up: the tick after the crossing
+#     starts with PLI_ENTERLEVEL {46}{GCHAR 1} for the cell entered (the
+#     reference client sends it on every level entry, TPlayer.cpp:975-978 ->
+#     TClient.cpp:4209-4227; the server then sends that cell's dynamic data).
 #   scripted_seam: before, the script-position announce (GS2
 #     _sync_script_position) skipped every other tick (its float throttle);
 #     it now sends on every tick the position changed (ticks 1 and 3).
@@ -391,7 +395,8 @@ EXPECTED = {
             [('PROPS', 'fixture_a.nw', ('sprite', 2), ('x2', 30.0), ('y2', 63.0))],
             [('PROPS', 'fixture_a.nw', ('sprite', 2), ('x2', 30.0), ('y2', 63.5))],
             [('PROPS', 'fixture_a.nw', ('sprite', 2), ('gmaplevely', 1), ('x2', 30.0), ('y2', 0.0))],
-            [('PROPS', 'fixture_c.nw', ('sprite', 2), ('x2', 30.0), ('y2', 0.5))],
+            [('PLI_ENTERLEVEL', 'fixture_c.nw', '21'),
+             ('PROPS', 'fixture_c.nw', ('sprite', 2), ('x2', 30.0), ('y2', 0.5))],
         ]},
     'seam_left': {
         'end': (62.5, 30.0), 'level': 'fixture_a.nw',
@@ -399,7 +404,8 @@ EXPECTED = {
             [('PROPS', 'fixture_b.nw', ('sprite', 1), ('x2', 0.5), ('y2', 30.0))],
             [('PROPS', 'fixture_b.nw', ('sprite', 1), ('x2', 0.0), ('y2', 30.0))],
             [('PROPS', 'fixture_b.nw', ('sprite', 1), ('gmaplevelx', 0), ('x2', 63.5), ('y2', 30.0))],
-            [('PROPS', 'fixture_a.nw', ('sprite', 1), ('x2', 63.0), ('y2', 30.0))],
+            [('PLI_ENTERLEVEL', 'fixture_a.nw', '21'),
+             ('PROPS', 'fixture_a.nw', ('sprite', 1), ('x2', 63.0), ('y2', 30.0))],
             [('PROPS', 'fixture_a.nw', ('sprite', 1), ('x2', 62.5), ('y2', 30.0))],
         ]},
     'seam_right': {
@@ -409,7 +415,8 @@ EXPECTED = {
             [('PROPS', 'fixture_a.nw', ('sprite', 3), ('x2', 63.0), ('y2', 30.0))],
             [('PROPS', 'fixture_a.nw', ('sprite', 3), ('x2', 63.5), ('y2', 30.0))],
             [('PROPS', 'fixture_a.nw', ('sprite', 3), ('gmaplevelx', 1), ('x2', 0.0), ('y2', 30.0))],
-            [('PROPS', 'fixture_b.nw', ('sprite', 3), ('x2', 0.5), ('y2', 30.0))],
+            [('PLI_ENTERLEVEL', 'fixture_b.nw', '21'),
+             ('PROPS', 'fixture_b.nw', ('sprite', 3), ('x2', 0.5), ('y2', 30.0))],
         ]},
     'seam_up': {
         'end': (30.0, 62.5), 'level': 'fixture_a.nw',
@@ -417,7 +424,8 @@ EXPECTED = {
             [('PROPS', 'fixture_c.nw', ('sprite', 0), ('x2', 30.0), ('y2', 0.5))],
             [('PROPS', 'fixture_c.nw', ('sprite', 0), ('x2', 30.0), ('y2', 0.0))],
             [('PROPS', 'fixture_c.nw', ('sprite', 0), ('gmaplevely', 0), ('x2', 30.0), ('y2', 63.5))],
-            [('PROPS', 'fixture_a.nw', ('sprite', 0), ('x2', 30.0), ('y2', 63.0))],
+            [('PLI_ENTERLEVEL', 'fixture_a.nw', '21'),
+             ('PROPS', 'fixture_a.nw', ('sprite', 0), ('x2', 30.0), ('y2', 63.0))],
             [('PROPS', 'fixture_a.nw', ('sprite', 0), ('x2', 30.0), ('y2', 62.5))],
         ]},
     'setlevel2_while_walking': {

@@ -488,6 +488,16 @@ class TilesetManager:
         self.backpal = ""
         self._composed_sheet: Optional[pygame.Surface] = None
         self._composed_sheet_valid = False
+        self._overlays_active: Optional[bool] = None
+
+    def _has_active_overlays(self) -> bool:
+        """Whether any addtiledef2 definition applies to the current level;
+        cached until the definitions or the level change (get_tile asks on
+        every call)."""
+        if self._overlays_active is None:
+            self._overlays_active = any(
+                self._applies(entry[1]) for entry in self.tiledefs)
+        return self._overlays_active
 
     def _applies(self, prefix: str) -> bool:
         return not prefix or self.current_level.startswith(prefix)
@@ -495,7 +505,8 @@ class TilesetManager:
     def set_current_level(self, level_name: str):
         """Level change: re-evaluate which tiledefs apply (defs themselves
         persist -- see class comment)."""
-        name = (level_name or "").lower()
+        # UpdateTiles: lowerCaseFilename(levelname) (TTiles.cpp:343-348)
+        name = strip_tiledef_image(level_name or "")
         if name != self.current_level:
             self.current_level = name
             self.clear_cache()
@@ -503,7 +514,7 @@ class TilesetManager:
     def set_tiledef(self, image: str, levelstart: str, x: int, y: int):
         """addtiledef2: paste `image` at sheet pixel (`x`, `y`) in levels
         starting with `levelstart`."""
-        entry = (strip_tiledef_image(image), (levelstart or "").lower(),
+        entry = (strip_tiledef_image(image), strip_tiledef_image(levelstart),
                  int(x), int(y))
         if entry in self.tiledefs:
             return
@@ -522,7 +533,7 @@ class TilesetManager:
         """addtiledef: replace the whole default tileset with `image` in
         levels starting with `levelstart`. `tile_type` is the def's m_type
         (0 classic, 1/2 new-world, 5 none)."""
-        entry = (strip_tiledef_image(image), (levelstart or "").lower(),
+        entry = (strip_tiledef_image(image), strip_tiledef_image(levelstart),
                  int(tile_type))
         if entry in self.full_tiledefs:
             return
@@ -585,6 +596,82 @@ class TilesetManager:
             log_swallowed(logger, level=logging.DEBUG)
             return None
 
+    def _active_overlays(self) -> List[Tuple[str, str, int, int]]:
+        """The addtiledef2 definitions that apply to the current level, after
+        UpdateTempTiles' shadowing (TTiles.cpp:374-470): at one (x, y) the
+        longest prefix wins, equal prefixes both stay, in definition order."""
+        active: List[Tuple[str, str, int, int]] = []
+        for entry in self.tiledefs:
+            if not self._applies(entry[1]):
+                continue
+            skip = False
+            for index in range(len(active) - 1, -1, -1):
+                other = active[index]
+                if (other[2], other[3]) != (entry[2], entry[3]):
+                    continue
+                if len(entry[1]) < len(other[1]):
+                    skip = True
+                    break
+                if len(entry[1]) > len(other[1]):
+                    del active[index]
+            if not skip:
+                active.append(entry)
+        return active
+
+    def _overlay_sheet(self, base: pygame.Surface) -> pygame.Surface:
+        """`base` with the addtiledef2 overlays laid in the way the reference
+        draws them. TTiles::getTileBitmapAndPos (TTiles.cpp:633-667) looks at
+        one 16x16 source cell at a time: an overlay that wholly contains the
+        cell supplies it (the smaller of two containing overlays wins, a later
+        one only when strictly smaller in both directions), and the cell is
+        then drawn from the overlay alone -- overlay transparency shows what
+        lies under the tile, not the base sheet. A cell an overlay only
+        partly covers still comes from the base sheet."""
+        overlays = []
+        for image, _prefix, x, y in self._active_overlays():
+            paste = self.sprite_mgr.load_sheet(image)
+            if paste is not None:
+                overlays.append((paste, x, y))
+        if not overlays:
+            return base.copy()
+        width = max([base.get_width()] + [x + p.get_width() for p, x, _ in overlays])
+        height = max([base.get_height()] + [y + p.get_height() for p, _, y in overlays])
+        size = self.TILE_SIZE
+        if (width, height) == base.get_size():
+            composed = base.copy()
+        else:
+            # an overlay may lie beyond the base sheet (the reference reads
+            # its own texture, not the base)
+            composed = pygame.Surface((width, height), pygame.SRCALPHA)
+            composed.blit(base, (0, 0))
+        clear = (0, 0, 0, 0)
+        if not composed.get_flags() & pygame.SRCALPHA:
+            clear = composed.get_colorkey()
+            if clear is None:
+                # Neither per-pixel alpha nor a colorkey: nothing could clear
+                # a cell, so the overlay would blend over the base. Go to an
+                # alpha surface, where a cell can be cleared.
+                alpha = pygame.Surface(composed.get_size(), pygame.SRCALPHA)
+                alpha.blit(composed, (0, 0))
+                composed = alpha
+                clear = (0, 0, 0, 0)
+        best: Dict[Tuple[int, int], Tuple[pygame.Surface, int, int]] = {}
+        for paste, ox, oy in overlays:
+            pw, ph = paste.get_size()
+            for cy in range(max(0, oy) // size * size, oy + ph, size):
+                for cx in range(max(0, ox) // size * size, ox + pw, size):
+                    if cx < ox or cy < oy or cx + size > ox + pw or cy + size > oy + ph:
+                        continue
+                    held = best.get((cx, cy))
+                    if (held is None or (pw < held[0].get_width()
+                                         and ph < held[0].get_height())):
+                        best[(cx, cy)] = (paste, ox, oy)
+        for (cx, cy), (paste, ox, oy) in best.items():
+            if clear is not None:
+                composed.fill(clear, (cx, cy, size, size))
+            composed.blit(paste, (cx, cy), (cx - ox, cy - oy, size, size))
+        return composed
+
     def _get_composed_sheet(self) -> Optional[pygame.Surface]:
         """Build the active sheet from its base and applicable pastes."""
         if self._composed_sheet_valid:
@@ -611,13 +698,7 @@ class TilesetManager:
             self._composed_sheet_valid = True
             return None
 
-        composed = base.copy()
-        for image, prefix, x, y in self.tiledefs:
-            if not self._applies(prefix):
-                continue
-            paste = self.sprite_mgr.load_sheet(image)
-            if paste is not None:
-                composed.blit(paste, (x, y))
+        composed = self._overlay_sheet(base)
 
         self._composed_sheet = composed
         self._composed_sheet_valid = True
@@ -639,8 +720,7 @@ class TilesetManager:
         if tileset is None:
             # backpal routes through the composed-sheet path too: the palette
             # swap happens on the whole sheet, not per extracted tile.
-            if self.backpal or any(self._applies(prefix)
-                                   for _, prefix, _, _ in self.tiledefs):
+            if self.backpal or self._has_active_overlays():
                 cache_key = ("<composed>", tile_id)
                 if cache_key in self.tile_cache:
                     return self.tile_cache[cache_key]
@@ -728,6 +808,7 @@ class TilesetManager:
         self.tile_cache.clear()
         self._composed_sheet = None
         self._composed_sheet_valid = False
+        self._overlays_active = None
 
 
 def create_placeholder_sprite(width: int = 32, height: int = 32,

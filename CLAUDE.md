@@ -29,8 +29,13 @@ pyreborn/
 │   ├── level.py          # level/board/warp        session.py  # handshake/auth
 │   ├── entities.py       # players/NPCs            combat.py   # combat relay
 │   ├── chat.py           # chat/RC                 files.py    # downloads
-│   └── scripts.py        # GS1/GS2 transport
+│   ├── scripts.py        # GS1/GS2 transport
+│   └── server_misc.py    # admin message, ping, upgrade URL, option mask, request-only packets
 ├── protocol.py           # Socket connection + encryption
+├── versions.py           # Version profiles: one per reference build token (type, cipher gen, per-build flags)
+├── version_negotiation.py # Parse the server's allowed-versions refusal, pick a profile for the one re-login
+├── features.py           # Client feature mask (enabled_features) + can_lay_items
+├── sparring.py           # Level sparring-zone flag from the NPC script (blocks pause)
 ├── packets.py            # Packet parsing/building - CRITICAL for debugging
 ├── player.py             # Player dataclass
 ├── listserver.py         # Listserver authentication

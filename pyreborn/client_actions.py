@@ -11,7 +11,7 @@ from reborn_protocol.coords import local_coord, segment_at, world_to_local
 
 from .client_callbacks import emit
 from .constants import BOMB_FUSE_TIME
-from .gmap_coords import level_at
+from .gmap_coords import has_level, level_at
 from .packets import (
     PacketBuilder, PacketID, build_animation, build_arrow_add,
     build_arrow_count, build_attack_player, build_baddy_add,
@@ -30,6 +30,32 @@ logger = logging.getLogger(__name__)
 
 
 class ActionsMixin:
+    def send_enter_level(self) -> bool:
+        """PLI_ENTERLEVEL {46}{GCHAR 1}: the player finished entering a level.
+
+        The reference client sends it from TPlayer::enterLevelMain
+        (TPlayer.cpp:975-978 -> TClient::sendEnterLevel, TClient.cpp:4209-4227;
+        the data is one '!', GCHAR 1). The reference server answers by sending
+        the dynamic data (NPCs, ...) of the player's segment and marking it and
+        its eight neighbours as seen (PlayerClientPackets.cpp
+        msgPLI_ENTERLEVEL)."""
+        return self._protocol.send_packet(PacketID.PLI_ENTERLEVEL, bytes([33]))
+
+    def _announce_level_entry(self) -> None:
+        """Send PLI_ENTERLEVEL once per level the player has entered.
+
+        Called after each received batch: by then the level's board is in
+        hand (the reference enters a level when its board has loaded) and no
+        client-initiated warp is still unconfirmed (the name flips at send,
+        before the server moves us)."""
+        name = self._current_level_name
+        if (not name or name == self.session.entered_level_sent
+                or not self._authenticated or self._awaiting_warp_confirm
+                or not name.endswith('.nw') or not has_level(self.levels, name)):
+            return
+        if self.send_enter_level():
+            self.session.entered_level_sent = name
+
     def drop_bomb(self, power: int = 1) -> bool:
         """
         Drop a bomb at current position (PLI_BOMBADD. The server runs the
@@ -288,8 +314,9 @@ class ActionsMixin:
 
         # Classic servers (v2.x) only handle the old PLI_SHOOT (40); they ignore
         # PLI_SHOOT2 (48), so projectiles — and Bomber Arena's room system — never
-        # relay. v6 clients use PLI_SHOOT2.
-        if str(self.version).startswith("2."):
+        # relay. The version profile's shoot_version says which one the build
+        # sends: v1 below 5.07, v2 from 5.07 (the reference's own split).
+        if self.shoot_version == 1:
             data = build_shoot_v1(self.player.x, self.player.y, 0,
                                   angle, speed, gani, params)
             return self._protocol.send_packet(PacketID.PLI_SHOOT, data)

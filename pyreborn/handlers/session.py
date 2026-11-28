@@ -43,6 +43,11 @@ def handle_disc_message(client, data):
     # Disconnect message (packet 16) - server kicked us / is shutting down
     reason = data.decode('latin-1', errors='replace').strip()
     client.disconnect_reason = reason
+    if client.login_will_retry(reason):
+        # A refused login the client is about to repeat (another version
+        # profile, or the account-in-use backoff) is not a lost session.
+        client.disconnect()
+        return
     client._notify_disconnect(reason)
     client.disconnect()
 

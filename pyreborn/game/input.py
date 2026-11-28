@@ -12,6 +12,8 @@ from pygame.locals import (
     K_UP, K_DOWN, K_BACKSPACE,
 )
 
+from ..features import FEATURE_PAUSE
+from ..sparring import level_is_sparring
 from ..hiding import HIDDEN_SPEED, is_hidden
 from . import keymap
 from .keymap import held, pressed_now
@@ -718,7 +720,11 @@ class InputMixin(ClockedMixin):
             return
 
         self._feed_gs1_input(keys)
-        if getattr(self.client.player, 'status', 0) & PLSTATUS.PAUSED:
+        # The pause lock needs feature bit 2 and a level that is not a
+        # sparring zone (TPlayer.cpp:7233-7234).
+        if (getattr(self.client.player, 'status', 0) & PLSTATUS.PAUSED
+                and self.client.feature_enabled(FEATURE_PAUSE)
+                and not level_is_sparring(self.client)):
             self.is_moving = False
             return
         self._auto_pickup_items()

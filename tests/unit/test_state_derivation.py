@@ -82,6 +82,16 @@ OLD_STATE_ALIASES = {
     'frozen': ('session', 'frozen'),
     'gani_setbackto': ('scripts', 'gani_setbackto'),
     'ghost_icon': ('session', 'ghost_icon'),
+    'shoot_version': ('session', 'shoot_version'),
+    'enabled_features': ('session', 'enabled_features'),
+    'server_options': ('session', 'server_options'),
+    'entered_level_sent': ('session', 'entered_level_sent'),
+    'admin_messages': ('session', 'admin_messages'),
+    'upgrade_url': ('session', 'upgrade_url'),
+    'ghost_text': ('session', 'ghost_text'),
+    'no_udp_players': ('session', 'no_udp_players'),
+    'file_decrypt_keys': ('session', 'file_decrypt_keys'),
+    'ping_value': ('session', 'ping_value'),
     'ghost_mode': ('session', 'ghost_mode'),
     'global_flags': ('session', 'global_flags'),
     'gmap_grid': ('gmap_state', 'gmap_grid'),
@@ -141,6 +151,12 @@ OLD_STATE_ALIASES = {
     'on_freeze': ('callbacks', 'on_freeze'),
     'on_fullstop': ('callbacks', 'on_fullstop'),
     'on_ghost_mode': ('callbacks', 'on_ghost_mode'),
+    'on_admin_message': ('callbacks', 'on_admin_message'),
+    'on_ghost_text': ('callbacks', 'on_ghost_text'),
+    'on_upgrade_url': ('callbacks', 'on_upgrade_url'),
+    'on_screenshot_request': ('callbacks', 'on_screenshot_request'),
+    'on_http_download': ('callbacks', 'on_http_download'),
+    'on_file_decrypt_key': ('callbacks', 'on_file_decrypt_key'),
     'on_gs2_bytecode': ('callbacks', 'on_gs2_bytecode'),
     'on_hide_npcs': ('callbacks', 'on_hide_npcs'),
     'on_hit_objects': ('callbacks', 'on_hit_objects'),
@@ -308,7 +324,7 @@ OLD_PACKET_EXPORTS = [
 
 def test_derived_aliases_equal_old_hand_table():
     assert _STATE_ALIASES == OLD_STATE_ALIASES
-    assert len(_STATE_ALIASES) == 183
+    assert len(_STATE_ALIASES) == 199
 
 
 def test_every_alias_is_an_installed_property():

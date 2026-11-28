@@ -8,6 +8,7 @@ from typing import Optional
 from reborn_protocol.gs1.runtime import UNSET
 import sys
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from .helpers import FREEZE_MAX_TICKS, FREEZE_TICKS_PER_SECOND, ZOOM_FACTOR_MAX, ZOOM_FACTOR_MIN, _GANI_TRANSFORM_DEFAULTS
 from .registry import _PLAYER_EMPTY_STRINGS, _PLAYER_MEMBER_ATTR, _PLAYER_READONLY, _TIMER_CANCEL
@@ -248,7 +249,7 @@ class _PlayerAttrObject(GS2Object):
     @staticmethod
     def _slot(key: str) -> Optional[int]:
         try:
-            i = int(to_num(key))
+            i = to_int32(to_num(key))
         except (TypeError, ValueError):
             return None
         return i if 1 <= i <= PLAYER_ATTR_COUNT else None
@@ -321,7 +322,7 @@ class _PlayerColorsObject(GS2Object):
     @classmethod
     def _slot(cls, key: str) -> Optional[int]:
         try:
-            i = int(to_num(key))
+            i = to_int32(to_num(key))
         except (TypeError, ValueError):
             return None
         return i if 0 <= i < cls.COLOR_COUNT else None
@@ -617,7 +618,7 @@ class _PlayerObject(GS2Object):
                         else (p.status & ~1))
             return
         if key == "headset" and p is not None:
-            number = int(to_num(value))
+            number = to_int32(to_num(value))
             if 0 <= number <= 99:
                 p.head_image = f"head{number}.png"
             return
@@ -640,7 +641,7 @@ class _PlayerObject(GS2Object):
             # The reference's setter floors at 0 and nothing else
             # (TServerPlayerProperties.cpp:119-123).
             previous = p.glove_power
-            setattr(p, "glove_power", max(0, int(to_num(value))))
+            setattr(p, "glove_power", max(0, to_int32(to_num(value))))
             sync_script_player_stat(self._rt2.client, p, "glove_power", previous)
             return
         if key in ("x", "y") and p is not None:
@@ -658,9 +659,9 @@ class _PlayerObject(GS2Object):
             # GS2 numbers are floats (player.dir = 3.0 broke direction
             # lookups) so coerce here, at the bridge.
             if key == "dir":
-                value = int(to_num(value)) % 4
+                value = to_int32(to_num(value)) % 4
             elif key == "sprite":
-                value = int(to_num(value))
+                value = to_int32(to_num(value))
             attr = _PLAYER_MEMBER_ATTR[key]
             previous = getattr(p, attr, None)
             if attr == 'hearts':

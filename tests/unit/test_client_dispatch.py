@@ -105,6 +105,11 @@ FLAT_ATTRIBUTES_USED_OUTSIDE_CLIENT = [
 # id here is a deliberate act; forgetting to is what the assertion below catches.
 HANDLED_IDS_ADDED_SINCE_REGISTRY = [
     132, 133, 193,
+    # handlers/server_misc.py: admin message (35), RC-only named ignores (67, 74),
+    # file decrypt key (104), ping (108), http download (109), upgrade URL (169),
+    # ghost text (173), no-UDP toggle (181), process query (183), screenshot
+    # request (184), server options (198).
+    35, 67, 74, 104, 108, 109, 169, 173, 181, 183, 184, 198,
     # PLO_UPDATEPACKAGEISUPDATED (187). GServer-v2 (server/src/Server.cpp)
     # pushes this to every client that has seen a file when that file changes
     # on disk. Handled now so the on-disk asset cache drops its stale copy and

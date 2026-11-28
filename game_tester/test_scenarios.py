@@ -241,15 +241,18 @@ QA_FIXTURE_LEVEL = "onlinestartlocal.nw"
 #: reference's bin/servers/default; chickenmap.png is the one asset present
 #: in both funtimes/world and funtimes-pygserver/world.
 FILE_DOWNLOAD_CANDIDATES = (
-    ("qa_script.gani", b"SPRITE", 1000),
+    ("qa_script.gani", (b"GANI0001", b"SPRITE"), 1000),
     ("chickenmap.png", b"\x89PNG\r\n\x1a\n", 100),
 )
 
 
-def file_download_verdict(data, magic: bytes, min_size: int) -> str:
+def file_download_verdict(data, magic, min_size: int) -> str:
     """'ok' or a short reason the downloaded bytes are not acceptable."""
     if not data:
         return "no data"
+    # `magic` is one prefix or a tuple of accepted ones: a gani may start with
+    # the GANI0001 header (required by the reference server since bf16e98e)
+    # or, in older fixtures, with its first line.
     if not data.startswith(magic):
         return "wrong header"
     if len(data) < min_size:
@@ -751,6 +754,10 @@ class TestScenarios:
         tried = []
 
         for filename, magic, min_size in FILE_DOWNLOAD_CANDIDATES:
+            # Drop any cached copy first: has_file()/get_file() read through
+            # the download cache, so a warm cache would pass this scenario
+            # without the server sending anything.
+            bot.client._invalidate_cached_file(filename)
             bot.client.request_file(filename)
             deadline = time.time() + 6.0
             while (time.time() < deadline and not bot.client.has_file(filename)
@@ -788,26 +795,53 @@ class TestScenarios:
         issues = []
 
         filename = QA_FIXTURE_LEVEL
-        # A refusal from earlier in the session must not count: this request
-        # has to raise the server's refusal counter.
-        attempts_before = bot.client._file_attempts.get(filename, 0)
-        bot.client.request_file(filename)
-        deadline = time.time() + 6.0
-        while (time.time() < deadline
-               and bot.client._file_attempts.get(filename, 0) <= attempts_before
-               and not bot.client.has_file(filename)):
-            bot.update(0.1)
-        refused = bot.client._file_attempts.get(filename, 0) > attempts_before
+        client = bot.client
+
+        def ask_and_wait() -> bool:
+            """Send the request and wait on the refusal counter alone:
+            has_file() reads through the download cache, so waiting on it
+            would end the loop at once on a warm cache."""
+            before = client._file_attempts.get(filename, 0)
+            client.request_file(filename)
+            deadline = time.time() + 6.0
+            while (time.time() < deadline
+                   and client._file_attempts.get(filename, 0) <= before):
+                bot.update(0.1)
+            return client._file_attempts.get(filename, 0) > before
+
+        # Leg 1: no cached copy, so the request goes out as PLI_WANTFILE.
+        client._invalidate_cached_file(filename)
+        refused = ask_and_wait()
+        stale_refused = None
+        skipped_stale = False
         if refused:
             # Bounded grace window in which data would arrive if the server
             # sent the level after refusing it.
             grace = time.time() + 1.0
-            while time.time() < grace and not bot.client.has_file(filename):
+            while time.time() < grace and not client.has_file(filename):
                 bot.update(0.1)
-        data = bot.client.get_file(filename)
-        passed = refused and not data
+            # Leg 2: a stale cached copy makes the client send the
+            # update-file request (PLI_UPDATEFILE, modtime differs); the
+            # reference answers it with the same refusal (PlayerClientPackets
+            # msgPLI_UPDATEFILE -> msgPLI_WANTFILE -> Player::sendFile).
+            client._received_files[filename] = b"stale"
+            client._store_cached_file(filename, b"stale", 1)
+            if client._cached_file_modtime(filename) == 1:
+                stale_refused = ask_and_wait()
+            else:
+                # Downloads are not persisted (persist_downloads off): the
+                # client has no modtime to send, so the request would be a
+                # plain WANTFILE and leg 2 would repeat leg 1.
+                stale_refused = True
+                skipped_stale = True
+            client._invalidate_cached_file(filename)
+        data = client.get_file(filename)
+        passed = refused and bool(stale_refused) and not data
         if not refused:
             description = f"Server did not refuse level file {filename}"
+        elif not stale_refused:
+            description = (f"Server did not refuse the update request for "
+                           f"{filename} with a stale cached copy")
         elif data:
             description = f"Server refused but data of {filename} is present"
         else:
@@ -816,8 +850,13 @@ class TestScenarios:
             issues.append(Issue(timestamp=time.time(), severity="HIGH", category="file",
                                 description=description,
                                 context={"bytes": len(data or b"")}))
-        details = (f"{filename}: refused, no data" if passed
-                   else f"{filename}: refused={refused}, bytes={len(data or b'')}")
+        if passed:
+            legs = ("cold cache; stale leg skipped, cache not persistent"
+                    if skipped_stale else "cold and stale cache")
+            details = f"{filename}: refused ({legs}), no data"
+        else:
+            details = (f"{filename}: refused={refused}, "
+                       f"stale_refused={stale_refused}, bytes={len(data or b'')}")
         return TestResult(name="level_file_refused", passed=passed,
                           duration=time.time() - start, details=details, issues=issues)
 

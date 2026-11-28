@@ -85,7 +85,7 @@ _CHARPROP_PLAYER = {
 # don't model, or world side-effects irrelevant to drawing the lobby). Swallowed
 # silently so a script full of them still runs its visible commands.
 _NOOP = frozenset({
-    "timereverywhere", "enablefeatures",
+    "timereverywhere",
     "noplayerkilling",
     "setcursor", "sleep",
     "savelog2",

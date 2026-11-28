@@ -497,18 +497,28 @@ class CombatMixin:
         emit(self, 'on_explosion', x, y, radius, power)
 
     def make_spy_explosion(self, direction: int, radius: int, kind: int,
-                           now: Optional[float] = None):
-        """The local half of a GS1 ``spyfire radius,kind``: a one-arm line of
-        explosion cells in front of the player.
+                           now: Optional[float] = None, *,
+                           owner: Optional[dict] = None):
+        """A one-arm line of spy explosion cells in front of a player.
 
-        TInitStatics.cpp:3934-3948 puts the origin spyd[direction] ahead of the
-        player and calls TServerLevel::spyExplosion (TServerLevel.cpp:1654-
-        1673), which runs putExplosion on every cell with `kind` as the type.
-        Returns the cells."""
+        With no `owner` this is the local half of a GS1 ``spyfire radius,kind``
+        (TInitStatics.cpp:3934-3948). With `owner` (a ``client.players`` entry)
+        it is an incoming PLO_FIRESPY: TClient_indatahandler_setfirespy ->
+        scriptfun_client_setfirespy (TClient.cpp:3753-3772, 5500-5507) runs the
+        same spyExplosion from the owner's position and facing, with the owner
+        as the damager. Both reach TServerLevel::spyExplosion (TServerLevel.cpp:
+        1654-1673), which runs putExplosion on every cell with `kind` as the
+        type. Returns the cells."""
         now = self.clock.sim_now() if now is None else now
-        x, y = spy_origin(self.player.x, self.player.y, direction)
+        if owner is None:
+            px, py, owner_id, from_player = (
+                self.player.x, self.player.y, self.player.id, False)
+        else:
+            px, py = owner.get('x', 0.0), owner.get('y', 0.0)
+            owner_id, from_player = owner.get('id', 0), True
+        x, y = spy_origin(px, py, direction)
         cells = spy_cells(x, y, direction, radius)
-        self._apply_explosion(x, y, radius, kind, self.player.id, False,
+        self._apply_explosion(x, y, radius, kind, owner_id, from_player,
                               now, cells=cells)
         for cell in cells:
             self.active_explosions.append({

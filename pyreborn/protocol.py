@@ -40,6 +40,18 @@ MAX_DECOMPRESSED_SIZE = 8 * 1024 * 1024
 MAX_SOCKET_DRAIN_BYTES = 4 * 1024 * 1024
 
 
+def _gen5_codec(key: int, profile, rc_nc: bool = False) -> Gen5Codec:
+    """The GEN_5 codec for a login under `profile`: builds 4.0211..5.12 send
+    with the cipher's partial-tail iteration off (versions.py). An RC or NC
+    connection never does: the reference tests the range against the RC
+    version id, which is outside it (Player.cpp:1798, PlayerClient.cpp:347)."""
+    codec = Gen5Codec(key)
+    codec.out_codec.allow_partial_iteration = (
+        True if rc_nc else profile.gen5_out_partial_iteration)
+    return codec
+
+
+
 class DecompressionLimitError(Exception):
     """Raised when an inbound compressed frame exceeds the size limit."""
 
@@ -60,96 +72,9 @@ if not IS_BROWSER:
     import select
 
 
-# =============================================================================
-# Version Configuration
-# =============================================================================
-
-class ClientType(Enum):
-    TYPE_CLIENT = 0
-    TYPE_RC = 1       # Remote Control
-    TYPE_NC = 3       # NPC Control
-    TYPE_CLIENT2 = 4
-    TYPE_CLIENT3 = 5
-    TYPE_RC2 = 6      # Alt RC version
-
-
-@dataclass
-class VersionConfig:
-    name: str
-    protocol_string: str  # 8-byte protocol version
-    build_string: Optional[str]
-    client_type: ClientType
-    sends_build: bool = False
-    # Encryption generation this client-type/version pair negotiates.
-    # Authoritative mapping (GServer PlayerClient.cpp handleLogin):
-    #   TYPE_CLIENT  + known version, no key  -> GEN_2
-    #   TYPE_CLIENT  + enc key (1.41 - 2.18)  -> GEN_3
-    #   TYPE_CLIENT2 (2.19 - 2.21, 3.x)       -> GEN_4
-    #   TYPE_CLIENT3 (2.22+)                  -> GEN_5
-    encryption_gen: int = 5
-
-
-VERSIONS = {
-    "1.411": VersionConfig(
-        name="1.411",
-        protocol_string="GNW13110",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT,
-        sends_build=False,
-        encryption_gen=3,   # "1.41 registers itself as PLTYPE_CLIENT, but does
-                            # include an encryption key" -> server flips to GEN_3
-    ),
-    "2.17": VersionConfig(
-        name="2.17",
-        protocol_string="GNW22122",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT,
-        sends_build=False,
-        encryption_gen=3,   # 1.41 - 2.18 client encryption era
-    ),
-    "2.21": VersionConfig(
-        name="2.21",
-        protocol_string="GNW01113",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT2,
-        sends_build=False,
-        encryption_gen=4,   # PLTYPE_CLIENT2 -> ENCRYPT_GEN_4 (bz2 only)
-    ),
-    "2.22": VersionConfig(
-        name="2.22",
-        protocol_string="GNW03014",
-        build_string="356",
-        client_type=ClientType.TYPE_CLIENT3,
-        sends_build=True
-    ),
-    # GServer-v2 gs2lib IUtil.cpp:107 (CLVER_2_31 = "GNW28015"). Login type
-    # follows the 2.22+ rule (PlayerClient.cpp handleLogin: any type other than
-    # CLIENT/CLIENT2/WEB is GEN_5), so TYPE_CLIENT3 like 2.22. The reference
-    # reads no build token for 2.x (account, password, then the identity
-    # string), so none is sent. 2.30+ clients report position as X2/Y2 pixels
-    # (PlayerProps.cpp "in 2.30+ clients"); see ClientState.use_pixel_props.
-    "2.31": VersionConfig(
-        name="2.31",
-        protocol_string="GNW28015",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT3,
-        sends_build=False
-    ),
-    "6.037": VersionConfig(
-        name="6.037",
-        protocol_string="G3D0311C",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT3,
-        sends_build=False
-    ),
-    "6.037_linux": VersionConfig(
-        name="6.037 (Linux)",
-        protocol_string="G3D0511C",
-        build_string=None,
-        client_type=ClientType.TYPE_CLIENT3,
-        sends_build=False
-    )
-}
+# Version profiles live in versions.py (one per reference build token).
+from .versions import (  # noqa: E402,F401
+    ClientType, VersionConfig, VERSIONS, profile_for, resolve_version_key)
 
 
 # =============================================================================
@@ -172,12 +97,12 @@ class Protocol:
         self.on_disconnect: Optional[Callable[[], None]] = None
 
         # Version config
-        self.version = VERSIONS.get(version, VERSIONS["2.22"])
+        self.version = profile_for(version) or VERSIONS["2.22"]
 
         # Encryption
         self.encryption_key = random.randint(0, 127)
         # Encryption generation, from the version entry. GEN_5 is the modern
-        # client/RC codec; GEN_4 = 2.19-2.21/3.x (bz2-only), GEN_3 = 1.41-2.18
+        # client/RC codec; GEN_4 = PLTYPE_CLIENT2 (2.19-2.21, 3.0-3.01; bz2-only), GEN_3 = 1.41-2.18
         # (client-side byte insertion + zlib). NC connections use GEN_2 (zlib
         # framing, no per-packet encryption and no encryption-key byte in the
         # login packet) - see use_gen2().
@@ -185,12 +110,14 @@ class Protocol:
         # Set only when send_login() constructs this connection's handshake.
         # Probe reporting reads this instead of the mutable codec setting.
         self.last_handshake_gen: Optional[int] = None
-        if self.gen == 3:
+        if self.gen == 2:
+            self.codec = Gen2Codec()
+        elif self.gen == 3:
             self.codec = Gen3Codec(self.encryption_key)
         elif self.gen == 4:
             self.codec = Gen4Codec(self.encryption_key)
         else:
-            self.codec = Gen5Codec(self.encryption_key)
+            self.codec = _gen5_codec(self.encryption_key, self.version)
         self.first_packet = True  # First response is just zlib compressed
 
         # Client type override (for RC/NC connections)
@@ -248,7 +175,8 @@ class Protocol:
             elif self.gen == 4:
                 self.codec = Gen4Codec(self.encryption_key)
             else:
-                self.codec = Gen5Codec(self.encryption_key)
+                self.codec = _gen5_codec(self.encryption_key, self.version,
+                                         self.client_type_override is not None)
             self.first_packet = True
             self.recv_buffer = b""
             self.raw_data_expected = 0
@@ -277,6 +205,18 @@ class Protocol:
         """
         self.gen = 2
         self.codec = Gen2Codec()
+
+    def set_version(self, version: str) -> bool:
+        """Switch to another version profile before the next connect().
+
+        Takes the profile's login type, token and cipher generation. Returns
+        False (and changes nothing) when `version` names no profile."""
+        profile = profile_for(version)
+        if profile is None:
+            return False
+        self.version = profile
+        self.gen = profile.encryption_gen
+        return True
 
     def _connection_lost(self) -> None:
         """The peer or the socket dropped. Flip `connected` and, on the
@@ -590,12 +530,11 @@ class WebSocketProtocol:
 
         # Encryption (same as TCP Protocol)
         self.encryption_key = random.randint(0, 127)
-        self.codec = Gen5Codec(self.encryption_key)
+        # Version config
+        self.version = profile_for(version) or VERSIONS["6.037"]
+        self.codec = _gen5_codec(self.encryption_key, self.version)
         self.first_packet = True
         self.last_handshake_gen: Optional[int] = None
-
-        # Version config
-        self.version = VERSIONS.get(version, VERSIONS["6.037"])
         self.client_type_override: Optional[ClientType] = None
 
         # Receive buffer and packet queue
@@ -630,7 +569,8 @@ class WebSocketProtocol:
         # stale codec/iterator, leftover buffered bytes, or a leftover
         # raw-data deficit from the previous connection.
         self.encryption_key = random.randint(0, 127)
-        self.codec = Gen5Codec(self.encryption_key)
+        self.codec = _gen5_codec(self.encryption_key, self.version,
+                                 self.client_type_override is not None)
         self.first_packet = True
         self.recv_buffer = b""
         self.raw_data_expected = 0
@@ -811,6 +751,14 @@ class WebSocketProtocol:
                     self.raw_data_buffer = b""
 
                 self.pending_packets.append((packet_id, packet_body))
+
+    def set_version(self, version: str) -> bool:
+        """Switch version profile before the next connect (see Protocol)."""
+        profile = profile_for(version)
+        if profile is None:
+            return False
+        self.version = profile
+        return True
 
     def disconnect(self):
         """Disconnect from proxy."""

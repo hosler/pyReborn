@@ -48,8 +48,9 @@ def test_sword_tests_all_five_ticks_and_late_entry(sim_time, client, monkeypatch
     assert client.player.action_mode == 0
     hits = sent_with(client, PacketID.PLI_HURTPLAYER)
     assert len(hits) == 1  # victim immunity remains two seconds
-    # attack packet direction bytes carry half of the radial delta.
-    assert hits[0][2:4] == bytes((32 + 24, 32 + 8))
+    # attack packet direction bytes: half of the radial delta in 1/16 tiles,
+    # sent as (count + 64) + 0x20 like the reference client (TClient.cpp:1515).
+    assert hits[0][2:4] == bytes((32 + 64 + 24, 32 + 64 + 8))
 
 
 def test_spin_uses_item_24_and_a_second_press(client):

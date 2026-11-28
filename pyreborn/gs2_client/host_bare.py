@@ -8,15 +8,25 @@ import math
 import random
 import re
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import floor_script_index, to_int32
 from reborn_protocol.gs2 import to_str
+from ..gmap_coords import grid_of
+from ..features import FEATURE_COMMANDS, apply_feature_command
 from ..gs1_client.frame import to_level
 from .helpers import _csv_flatten
 from .objects_player import PLATFORM_NAME, _engine_object
-from .registry import _GS1_PURE, _GS2_BARE, _GS2_BARE_GUI, _TIMER_CANCEL, _WORD_BORDER, _gs2_builtin, logger
+from .registry import floor_int32, _GS1_PURE, _GS2_BARE, _GS2_BARE_GUI, _TIMER_CANCEL, _WORD_BORDER, _gs2_builtin, logger
 import logging
 from ..logutil import log_swallowed
 
 class HostBareMixin:
+
+    @_gs2_builtin(_GS2_BARE, *FEATURE_COMMANDS)
+    def _bi_features(self, vm, name, args, obj):
+        # TInitStatics.cpp:3225-3290: the client feature mask (features.py).
+        apply_feature_command(self.rt2.client, name,
+                              to_int32(to_num(args[0])) if args else 0)
+        return 0.0
 
     @_gs2_builtin(_GS2_BARE, "attachplayertoobj", "detachplayer")
     def _bi_player_attachment(self, vm, name, args, obj):
@@ -26,8 +36,8 @@ class HostBareMixin:
             if name == "detachplayer":
                 sync_attachment(client, client.player)
                 detach(client, client.player, send=True)
-            elif len(args) >= 2 and int(to_num(args[0])) == 0:
-                attach(client, client.player, int(to_num(args[1])), send=True)
+            elif len(args) >= 2 and to_int32(to_num(args[0])) == 0:
+                attach(client, client.player, to_int32(to_num(args[1])), send=True)
         return 0.0
 
     _KEY_TEXT = tuple((',,,,,,,,Backspace,Tab,,,,Enter,,,Shift,Ctrl,Menu,Pause,Capslock,,,,,,,Escape,,,,,Space,'
@@ -48,7 +58,7 @@ class HostBareMixin:
                 if text == wanted:
                     return float(code)
             return 0.0
-        code = int(to_num(args[0])) & 255 if args else 0
+        code = to_int32(to_num(args[0])) & 255 if args else 0
         if name == "keyname":
             binding = self.rt2._control_bindings.get((code, 0))
             if binding is None:
@@ -70,7 +80,7 @@ class HostBareMixin:
 
     @_gs2_builtin(_GS2_BARE, "findnpcbyid")
     def _bi_find_npc_by_id(self, vm, name, args, obj):
-        npc_id = int(to_num(args[0])) if args else 0
+        npc_id = to_int32(to_num(args[0])) if args else 0
         if npc_id not in (getattr(self.rt2.client, "npcs", {}) or {}):
             return 0.0
         npc_vm = self.rt2.vms["npc"].get(npc_id) or self.rt2.vms["npc"].get(str(npc_id))
@@ -131,11 +141,12 @@ class HostBareMixin:
                 if precision is not None:
                     rendered = rendered[:precision]
             elif spec == "c":
-                rendered = chr(int(to_num(value) + .5) & 255)
+                rendered = chr(floor_script_index(value) & 255)
             elif spec == "f":
                 rendered = f"{to_num(value):.{6 if precision is None else precision}f}"
             else:
-                number = math.floor(to_num(value) + .5)
+                # format2FloatToInt (TFormat2_FormatParameters.cpp:7-14) = floorScriptIndex
+                number = floor_script_index(value)
                 if spec == "u":
                     number &= 0xffffffff
                 if spec in "xX":
@@ -166,8 +177,8 @@ class HostBareMixin:
         surface = self._image_surface(args[0] if args else "")
         if surface is None:
             return [] if name == "getimgpixel" else 1.0
-        x = int(to_num(args[1])) if len(args) > 1 else 0
-        y = int(to_num(args[2])) if len(args) > 2 else 0
+        x = to_int32(to_num(args[1])) if len(args) > 1 else 0
+        y = to_int32(to_num(args[2])) if len(args) > 2 else 0
         def transparent(px, py):
             if not (0 <= px < surface.get_width() and 0 <= py < surface.get_height()):
                 return True
@@ -182,9 +193,14 @@ class HostBareMixin:
             return [float(color[0]) / 255, float(color[1]) / 255, float(color[2]) / 255]
         if name == "isimgpixeltransparent":
             return 1.0 if transparent(x, y) else 0.0
-        width = max(0, int(to_num(args[3]))) if len(args) > 3 else 0
-        height = max(0, int(to_num(args[4]))) if len(args) > 4 else 0
-        return 1.0 if all(transparent(px, py) for py in range(y, y + height) for px in range(x, x + width)) else 0.0
+        width = max(0, to_int32(to_num(args[3]))) if len(args) > 3 else 0
+        height = max(0, to_int32(to_num(args[4]))) if len(args) > 4 else 0
+        # Cells outside the image count as transparent, so only the part
+        # inside the surface is walked (a script-sized rectangle must not
+        # make the loop as long as its size).
+        x0, x1 = max(x, 0), min(x + width, surface.get_width())
+        y0, y1 = max(y, 0), min(y + height, surface.get_height())
+        return 1.0 if all(transparent(px, py) for py in range(y0, y1) for px in range(x0, x1)) else 0.0
 
     @_gs2_builtin(_GS2_BARE, "freefileresources")
     def _bi_free_file_resources(self, vm, name, args, obj):
@@ -225,18 +241,18 @@ class HostBareMixin:
             source = (pygame.display.get_surface() if name == "makescreenshotfull"
                       else viewport.canvas)
             if name == "makescreenshot2":
-                width = max(1, int(to_num(args[5]))) if len(args) > 5 else source.get_width()
-                height = max(1, int(to_num(args[6]))) if len(args) > 6 else source.get_height()
+                width = max(1, to_int32(to_num(args[5]))) if len(args) > 5 else source.get_width()
+                height = max(1, to_int32(to_num(args[6]))) if len(args) > 6 else source.get_height()
                 cx, cy = game.camera.world_to_screen(
                     to_num(args[2]) if len(args) > 2 else game.camera.center[0],
                     to_num(args[3]) if len(args) > 3 else game.camera.center[1])
-                rect = pygame.Rect(int(cx - width / 2), int(cy - height / 2), width, height)
+                rect = pygame.Rect(to_int32(cx - width / 2), to_int32(cy - height / 2), width, height)
                 rect.clamp_ip(source.get_rect())
                 source = source.subsurface(rect).copy()
             else:
                 offset = 1 if name == "makescreenshotfull" else 2
-                width = int(to_num(args[offset])) if len(args) > offset else 0
-                height = int(to_num(args[offset + 1])) if len(args) > offset + 1 else 0
+                width = to_int32(to_num(args[offset])) if len(args) > offset else 0
+                height = to_int32(to_num(args[offset + 1])) if len(args) > offset + 1 else 0
                 if width > 0 and height > 0 and source.get_size() != (width, height):
                     source = pygame.transform.smoothscale(source, (width, height))
             pygame.image.save(source, str(target))
@@ -389,7 +405,7 @@ class HostBareMixin:
         # (mobile/Era name); the usage admits only the C chr() reading.
         # Out-of-range codes answer "" rather than raising.
         try:
-            code = int(to_num(args[0])) if args else 0
+            code = to_int32(to_num(args[0])) if args else 0
             return chr(code) if 0 < code < 0x110000 else ""
         except (ValueError, OverflowError):
             return ""
@@ -418,8 +434,8 @@ class HostBareMixin:
         # leaves that parameter unnamed -- while worldy uses both.
         game = getattr(self.rt2, "game_shell", None)
         camera = getattr(game, "camera", None)
-        sx = math.floor(to_num(args[0]) + 0.0001) if args else 0
-        sy = math.floor(to_num(args[1]) + 0.0001) if len(args) > 1 else 0
+        sx = floor_int32(to_num(args[0]) + 0.0001) if args else 0
+        sy = floor_int32(to_num(args[1]) + 0.0001) if len(args) > 1 else 0
         if camera is None:
             return float(sx if name == "worldx" else sy)
         point = camera.screen_to_world(sx, sy)
@@ -427,9 +443,17 @@ class HostBareMixin:
 
     @_gs2_builtin(_GS2_BARE, "getmapx", "getmapy")
     def _bi_getmapxy(self, vm, name, args, obj):
-        player = getattr(self.rt2.client, "player", None)
-        pos = getattr(player, "x" if name == "getmapx" else "y", 0.0)
-        return float(int(to_num(pos) // 64))
+        # getmapx(levelname) / getmapy(levelname): the level's column / row in
+        # the loaded gmap, -1 when it is not there (TInitStatics.cpp:2103-2128:
+        # getLevelPos, an indexOf of the lower-cased name in the gmap's level
+        # list, taken modulo / divided by the gmap width).
+        client = self.rt2.client
+        level_name = to_str(args[0]).strip() if args else ""
+        width = int(getattr(client, "gmap_width", 0) or 0)
+        cell = grid_of(getattr(client, "gmap_grid", None), level_name)
+        if cell is None or width <= 0:
+            return -1.0
+        return float(cell[0] if name == "getmapx" else cell[1])
 
     @_gs2_builtin(_GS2_BARE, "getmusicfilename")
     def _bi_getmusicfilename(self, vm, name, args, obj):
@@ -485,7 +509,7 @@ class HostBareMixin:
 
     @_gs2_builtin(_GS2_BARE, "findplayerbyid")
     def _bi_findplayerbyid(self, vm, name, args, obj):
-        return self.rt2.player_by_id(int(to_num(args[0]))) if args else 0.0
+        return self.rt2.player_by_id(to_int32(to_num(args[0]))) if args else 0.0
 
     @_gs2_builtin(_GS2_BARE, "loadtranslation")
     def _bi_loadtranslation(self, vm, name, args, obj):
@@ -528,7 +552,7 @@ class HostBareMixin:
 
     @_gs2_builtin(_GS2_BARE, "findimg")
     def _bi_findimg(self, vm, name, args, obj):
-        return self.rt2.find_image(vm, int(to_num(args[0]))) if args else 0.0
+        return self.rt2.find_image(vm, to_int32(to_num(args[0]))) if args else 0.0
 
     @_gs2_builtin(_GS2_BARE, "enabledefaultcamera")
     def _bi_enabledefaultcamera(self, vm, name, args, obj):
@@ -715,7 +739,7 @@ class HostBareMixin:
                 try:
                     game.player_anim.set_animation(
                         base,
-                        int(to_num(getattr(rt2.client.player,
+                        to_int32(to_num(getattr(rt2.client.player,
                                            "direction", 0))))
                     game.current_anim_name = base
                 except Exception:
@@ -979,20 +1003,34 @@ class HostBareMixin:
         return hashlib.md5(raw.encode("latin-1", "replace")).hexdigest()
 
     @_gs2_builtin(_GS2_BARE, "extractfilename", "extractfilebase",
-                  "extractfileext")
+                  "extractfileext", "getextension", "extractfilepath")
     def _bi_extractfile(self, vm, name, args, obj):
-        # Pure path helpers (the engine's own spelling of basename /
-        # stem / suffix); both separators, since script-built paths mix
-        # them. extractfileext keeps the dot, matching the call sites'
-        # `if (extractfileext(f) == ".gani")` comparisons.
-        leaf = to_str(args[0]).replace("\\", "/").rsplit("/", 1)[-1] \
-            if args else ""
+        # TFileScripting::funcDefs (quattroplay/src/TFileScripting.cpp:471-
+        # 487) -> TFiles::extractFilename / extractFileBase / extractFileExt
+        # (getextension is the same function) / extractFilepath
+        # (TFiles.cpp:25-33, 158-170, 265-280, 656-700). Separators are "/"
+        # and "\\" (TInitStatics.cpp:5072).
+        text = to_str(args[0]) if args else ""
+        cut = max(text.rfind("/"), text.rfind("\\")) + 1   # LastDelimiter
+        if name == "extractfilepath":
+            # up to and INCLUDING the last separator; "" without one
+            return text[:cut] if cut >= 1 else ""
+        if name in ("extractfileext", "getextension"):
+            # scans the whole string for the last '.' (a '.' before the last
+            # separator counts), lower-cased; an escaped dot "%046" counts too
+            for index in range(len(text) - 1, -1, -1):
+                ch = text[index]
+                if ch == "%" and index < len(text) - 3 \
+                        and text[index + 1:index + 4] == "046":
+                    return "." + text[index + 4:].lower()
+                if ch == ".":
+                    return text[index:].lower()
+            return ""
+        leaf = (text[cut:] if cut >= 1 else text).strip()
         if name == "extractfilename":
             return leaf
-        base, dot, ext = leaf.rpartition(".")
-        if not dot:
-            return leaf if name == "extractfilebase" else ""
-        return base if name == "extractfilebase" else dot + ext
+        dot = leaf.rfind(".")
+        return leaf[:dot] if dot >= 0 else leaf
 
     @_gs2_builtin(_GS2_BARE, "findfiles")
     def _bi_findfiles(self, vm, name, args, obj):
@@ -1007,11 +1045,11 @@ class HostBareMixin:
     @_gs2_builtin(_GS2_BARE, "adventure_getcontrolbinding",
                   "adventure_setcontrolbinding")
     def _bi_control_binding(self, vm, name, args, obj):
-        action = int(to_num(args[0])) if args else 0
-        slot = int(to_num(args[1])) if len(args) > 1 else 0
+        action = to_int32(to_num(args[0])) if args else 0
+        slot = to_int32(to_num(args[1])) if len(args) > 1 else 0
         binding_key = (action, slot)
         if name == "adventure_setcontrolbinding":
-            keycode = int(to_num(args[2])) if len(args) > 2 else -1
+            keycode = to_int32(to_num(args[2])) if len(args) > 2 else -1
             self.rt2._control_bindings[binding_key] = keycode
             return 0.0
         keycode = self.rt2._control_bindings.get(binding_key, -1)

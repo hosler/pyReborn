@@ -5,6 +5,7 @@ from __future__ import annotations
 from reborn_protocol.gs2 import GS2Object
 from reborn_protocol.gs2 import VMCoroutineWait
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from .registry import _FALL_THROUGH, _GS2_OBJ_METHODS, _GS2_STR_METHODS, _gs2_builtin, _gs2_sort_key
 from .objects import _LevelObject
@@ -55,7 +56,7 @@ class HostObjmethodsMixin:
             return 0.0
         if name in ("showemoticon", "showemoticonbykey"):
             if player is not None:
-                player.show_emoticon((int(to_num(args[0])) if name.endswith("bykey")
+                player.show_emoticon((to_int32(to_num(args[0])) if name.endswith("bykey")
                                       else to_str(args[0])) if args else "")
             return 0.0
         if name == "hideemoticon":
@@ -69,7 +70,7 @@ class HostObjmethodsMixin:
         if game is not None and getattr(game, "dialogue_text", None) is not None:
             pager = getattr(game, "dialogue_pager", None)
             if pager is not None:
-                pager.scroll(int(to_num(args[0])) if args else 0)
+                pager.scroll(to_int32(to_num(args[0])) if args else 0)
         return 0.0
 
     # -- _GS2_OBJ_METHODS: object methods with no type gate -----------------
@@ -130,7 +131,7 @@ class HostObjmethodsMixin:
         # same server-scoped, size-capped cache save_lines enforces. Mode 1
         # appends, anything else replaces.
         if args and isinstance(obj, GS2Object):
-            append = len(args) > 1 and int(to_num(args[1])) == 1
+            append = len(args) > 1 and to_int32(to_num(args[1])) == 1
             self.rt2.save_lines(to_str(args[0]), self._vars_lines(obj, skip=("name",)),
                                 append=append)
         return 0.0
@@ -150,7 +151,7 @@ class HostObjmethodsMixin:
         # `temp.s.savestring(...)`, a GS2VarString holding the variable's own
         # value (the VM tags it; see reborn_protocol gs2/vm.py).
         if args and isinstance(obj, (str, int, float, bool)):
-            mode = int(to_num(args[1])) if len(args) > 1 else 0
+            mode = to_int32(to_num(args[1])) if len(args) > 1 else 0
             self.rt2.save_text(to_str(args[0]), to_str(obj), mode)
         return 0.0
 

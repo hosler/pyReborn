@@ -11,6 +11,7 @@ from ..gs1_client.frame import npc_axis, write_npc_axis
 from ..particles import emitter_for_record
 from reborn_protocol.gs2 import to_bool
 from reborn_protocol.gs2 import to_num
+from reborn_protocol.gs2.values import to_int32
 from reborn_protocol.gs2 import to_str
 from reborn_protocol.coords import segment_at
 from .helpers import _GANI_TRANSFORM_DEFAULTS
@@ -75,7 +76,7 @@ class _NpcColorsObject(GS2Object):
     @staticmethod
     def _slot(key: str) -> Optional[str]:
         try:
-            i = int(to_num(key))
+            i = to_int32(to_num(key))
         except (TypeError, ValueError):
             return None
         return f"color{i}" if 0 <= i <= 4 else None
@@ -377,7 +378,7 @@ class _LayerImage(GS2Object):
         if k == "visible":
             self._rec["visible"] = to_bool(value)
         elif k == "layer":
-            self._rec["vis"] = int(to_num(value))
+            self._rec["vis"] = to_int32(to_num(value))
             self._rec["vis_set"] = True
         elif k in self._NUM_KEYS:
             self._rec[k] = to_num(value)
@@ -476,9 +477,11 @@ class _LevelObject(GS2Object):
             value = super().get("isnopkzone")
             return 0.0 if value is None else (1.0 if to_bool(value) else 0.0)
         if k == "issparringzone":
-            # The level constructor clears this flag and no handled packet
-            # supplies it to this client.
-            return 0.0
+            # TServerLevelProperties.cpp:28. The flag follows the level's NPC
+            # scripts, the way a server marks a sparring zone (sparring.py).
+            from ..sparring import level_is_sparring
+            client = self._rt2.client
+            return 1.0 if client is not None and level_is_sparring(client) else 0.0
         if k == "tilelayercount":
             # TServerLevel's m_tileLayers array size. PLO_BOARDLAYER ids are
             # sparse here, so report the highest occupied one; a level with

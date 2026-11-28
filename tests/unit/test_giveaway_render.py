@@ -38,7 +38,8 @@ def _renderer(player, selected, sprite):
     # Like the carry harness, run the real renderer with an offline screen
     # recording blits; unrelated body, chat and swamp passes are stubbed.
     return SimpleNamespace(
-        client=SimpleNamespace(player=player), screen=Mock(), clock=Clock(),
+        client=SimpleNamespace(player=player, feature_enabled=lambda bit: True,
+                               can_lay_items=lambda: True), screen=Mock(), clock=Clock(),
         sprite_mgr=SimpleNamespace(get_sprite=Mock(return_value=sprite)),
         _giveaway_item=selected, _PLAYER_ANCHOR_FIX=8, debug_mode=False,
         camera=SimpleNamespace(),

@@ -2,6 +2,9 @@
 
 from reborn_protocol import PLPROP, PLSTATUS
 
+from .features import FEATURE_PAUSE
+from .sparring import level_is_sparring
+
 
 def toggle_pause(game):
     player = game.client.player
@@ -11,8 +14,10 @@ def toggle_pause(game):
     # Only ENTERING pause is gated; a paused player can always release it,
     # even after a server-side HP set left them dead while paused.
     if (not player.status & PLSTATUS.PAUSED and (
-            player.hearts <= 0 or player.action_mode == 11
+            not game.client.feature_enabled(FEATURE_PAUSE)
+            or player.hearts <= 0 or player.action_mode == 11
             or getattr(game.client, 'ghost_mode', False)
+            or level_is_sparring(game.client)
             or (flags is not None and flags.get('disablepause'))
             or (level is not None and level.get('isnopausezone')))):
         return

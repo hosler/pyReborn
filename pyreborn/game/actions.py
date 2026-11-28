@@ -12,6 +12,7 @@ from pygame.locals import (
 from reborn_protocol.coords import level_index, segment_at, world_to_local
 
 from .. import ground_items
+from ..features import FEATURE_CYCLE_WEAPONS
 from ..gmap_coords import origin_at
 from ..gani import direction_from_delta
 from ..ground_effects import (
@@ -182,10 +183,11 @@ class ActionsMixin(ClockedMixin):
     def _giveaway_select(self):
         """S-held A press: enter / advance selection (TPlayer.cpp:6612-6687).
 
-        The first press also needs canLayItem (TPlayer.cpp:2064). The
-        enabledfeatures 0x10 gate (:2064) is not modelled: this client keeps
-        no enablefeatures mask."""
+        The first press also needs canLayItem and the 0x10 feature bit
+        (TPlayer.cpp:2064, :2278)."""
         if getattr(self.client, 'ghost_mode', 0):
+            return None
+        if not self.client.can_lay_items():
             return None
         if self._giveaway_item is None and not self._can_lay_item():
             return None
@@ -1208,7 +1210,10 @@ class ActionsMixin(ClockedMixin):
                 # Default to sword attack
                 self.client.sword_attack(self.client.player.direction)
     def _cycle_weapon(self):
-        """Cycle through available weapons."""
+        """Cycle through available weapons (feature bit 0x20, TPlayer.cpp:2094,
+        :2290)."""
+        if not self.client.feature_enabled(FEATURE_CYCLE_WEAPONS):
+            return
         self.inventory_ui.cycle_weapon(self.weapons)
     def _try_link_warp(self) -> bool:
         """Warp through a link under the player, but only on the rising edge of

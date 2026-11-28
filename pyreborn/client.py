@@ -7,6 +7,7 @@ In browser, use proxy_url parameter to connect via WebSocket proxy.
 """
 
 import logging
+import threading
 import traceback
 from typing import Optional, Dict, List, Tuple
 
@@ -21,6 +22,9 @@ from reborn_protocol.coords import (
 
 from .clock import Clock
 from .protocol import Protocol, WebSocketProtocol, IS_BROWSER
+from .versions import VERSIONS, profile_for, resolve_version_key
+from .version_negotiation import choose_profile, parse_allowed_versions
+from . import features as _features
 from .player import Player
 from .gmap_coords import get_ci, in_grid, level_at, same_level
 # BoundedLRU / MAX_CACHED_* keep their old client.py names for callers and
@@ -82,21 +86,45 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
 
     def __init__(self, host: str = "localhost", port: int = 14900, version: str = "2.22",
                  proxy_url: Optional[str] = None,
-                 source_address: Optional[str] = None):
+                 source_address: Optional[str] = None,
+                 auto_version: bool = False,
+                 allow_cipher_downgrade: bool = False):
         """
         Create a new client.
 
         Args:
             host: Server hostname or IP
             port: Server port (default 14900)
-            version: Protocol version ("2.22" or "6.037")
+            version: Version profile key, reference display name or login token
+                     (versions.VERSIONS; "2.22" and "6.037" are the usual ones)
             proxy_url: WebSocket proxy URL for browser (e.g., "ws://localhost:14901")
                        Required when running in browser, ignored otherwise.
             source_address: Local IP to bind before connecting (native sockets only).
+            auto_version: when the server refuses the version and lists the
+                          allowed ones, log in once more under the best allowed
+                          profile (version_negotiation.py). Off by default: a
+                          probe or test must log in as the version it asked
+                          for. Never used for RC and NC connections.
+            allow_cipher_downgrade: with auto_version, also allow a profile
+                          of a LOWER cipher generation than the requested one.
         """
         self.host = host
         self.port = port
+        version = resolve_version_key(version) or version
         self.version = version
+        self.auto_version = auto_version
+        self.allow_cipher_downgrade = allow_cipher_downgrade
+        self._login_cancelled = threading.Event()
+        # Opt-in: retry a login the server refused with "Account is already in
+        # use." after these delays (seconds). The server (Player.cpp:729-752)
+        # drops an older session of the account that has been silent for 30 s
+        # and lets the new login through, so the 1+2+4+8+16 = 31 s schedule can
+        # outlast a stale connection of our own.
+        self.retry_account_in_use = False
+        self.account_retry_delays = (1, 2, 4, 8, 16)
+        self._account_retry_sleep = None    # tests inject; default clock.sleep
+        self._version_retried = False
+        self._account_retries_left = 0
         self.proxy_url = proxy_url
         self.persist_downloads = True
         # The one clock of this client and of any GameClient built over it.
@@ -166,7 +194,9 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
             'server_mode', 'classic_mode_disabled', 'server_warp_info',
             'last_server_warp', 'last_server_warp_at',
             'server_warp_declined_until', 'server_warp_offers',
-            'server_warp_notice_at')
+            'server_warp_notice_at', 'enabled_features', 'server_options',
+            'entered_level_sent', 'admin_messages', 'upgrade_url', 'ghost_text', 'no_udp_players',
+            'file_decrypt_keys', 'ping_value')
         self._clear_hide_player()
         self._clear_hide_sword()
         self._last_self_props = None
@@ -210,6 +240,7 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
         # event from the closing transport must stay silent too.
         self._disconnect_notified = True
         self._socket_dropped = False
+        self._login_cancelled.set()
         self._protocol.disconnect()
         self._authenticated = False
 
@@ -292,7 +323,33 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
         self._logging_in = True
         ok = False
         try:
+            self._version_retried = False
+            self._login_cancelled.clear()
+            self._account_retries_left = (
+                len(self.account_retry_delays) if self.retry_account_in_use else 0)
             ok = self._login_wait(username, password, timeout)
+            attempt = 0
+            while not ok:
+                reason = self.disconnect_reason
+                target = self._version_retry_target(reason)
+                if target is not None:
+                    self._version_retried = True
+                    self._switch_version(target)
+                elif self._account_in_use_retry_due(reason):
+                    self._account_retries_left -= 1
+                    delay = self.account_retry_delays[attempt]
+                    attempt += 1
+                    if self._account_retry_sleep is not None:
+                        self._account_retry_sleep(delay)
+                    else:
+                        self._login_cancelled.wait(delay)
+                    if self._login_cancelled.is_set():
+                        break      # disconnect() during the wait: no new connect
+                else:
+                    break
+                if not self.connect():
+                    break
+                ok = self._login_wait(username, password, timeout)
         finally:
             self._logging_in = False
             if not ok:
@@ -300,6 +357,66 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
                 if not self.connected:
                     self._disconnect_notified = True
         return ok
+
+    # -- login retries ---------------------------------------------------------
+
+    def _version_retry_target(self, reason: str) -> Optional[str]:
+        """The profile to log in under next, when `reason` is the server's
+        version refusal and the one retry is still unused."""
+        if not self.auto_version or self._version_retried:
+            return None
+        # RC and NC logins keep the generation their login type set (the
+        # reference checks their version id, not a game build).
+        if self._protocol.client_type_override is not None:
+            return None
+        allowed = parse_allowed_versions(reason or "")
+        if allowed is None:
+            return None
+        current = resolve_version_key(self.version) or self.version
+        if not self.allow_cipher_downgrade:
+            floor = profile_for(current)
+            if floor is not None:
+                allowed = [k for k in allowed
+                           if k in VERSIONS
+                           and VERSIONS[k].encryption_gen >= floor.encryption_gen]
+        return choose_profile(allowed, current)
+
+    def _account_in_use_retry_due(self, reason: str) -> bool:
+        return (self._account_retries_left > 0
+                and "already in use" in (reason or "").lower())
+
+    def login_will_retry(self, reason: str) -> bool:
+        """True while a login in progress will retry after `reason` instead of
+        giving up (the disconnect handler then keeps quiet)."""
+        return self._logging_in and (
+            self._version_retry_target(reason) is not None
+            or self._account_in_use_retry_due(reason))
+
+    def _switch_version(self, version: str) -> None:
+        """Adopt another version profile for the next connect()."""
+        logger.info("server refused version %s; retrying as %s", self.version, version)
+        self.version = version
+        self._protocol.set_version(version)
+        self.session.apply_version(version)
+
+    # -- feature mask (features.py) --------------------------------------------
+
+    def enable_features(self, mask: int) -> None:
+        """Script `enablefeatures(mask)`: replace the feature mask."""
+        self.session.enabled_features = int(mask) & 0xFFFFFFFF
+
+    def update_features(self, clear_mask: int, set_mask: int) -> None:
+        """Script disable*/enable* helpers: clear then set bits."""
+        self.session.enabled_features = (
+            (self.session.enabled_features & ~int(clear_mask)) | int(set_mask))
+
+    def feature_enabled(self, bit: int) -> bool:
+        """True when `bit` (a features.FEATURE_* value) is set in the mask."""
+        return _features.feature_enabled(self.session.enabled_features, bit)
+
+    def can_lay_items(self) -> bool:
+        """True when the feature mask allows laying items (bit 0x10)."""
+        return _features.can_lay_items(self.session.enabled_features)
 
     def _login_wait(self, username: str, password: str, timeout: float) -> bool:
         # Send login packet
@@ -441,6 +558,8 @@ class Client(CallbackMixin, MovementMixin, CombatMixin, AppearanceMixin, Actions
                     self.disconnect_reason or "Connection lost")
             except Exception:
                 logger.exception("on_disconnect callback raised")
+
+        self._announce_level_entry()
 
         # A stalled download is a real-time wait, not simulation: checked on
         # every receive, against frame time.

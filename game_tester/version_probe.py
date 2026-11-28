@@ -50,6 +50,8 @@ def probe_version(version: str, host: str = "localhost", port: int = 14900,
                 # Most likely the server generation doesn't allow this version.
                 return "SKIP", "login refused/timed out (version not allowed by server generation?)"
 
+            if c.version != version:
+                return "FAIL", f"logged in as {c.version!r}, not the probed {version!r}"
             board_ok = bool(c.tiles) and sum(1 for t in c.tiles if t) > 100
             level_ok = bool(c.player.level)
 
@@ -67,7 +69,7 @@ def probe_version(version: str, host: str = "localhost", port: int = 14900,
             chat_ok = c.connected
 
             ok = board_ok and level_ok and move_ok and chat_ok
-            details = (f"level={c.player.level!r} board={board_ok} "
+            details = (f"version={c.version} level={c.player.level!r} board={board_ok} "
                        f"move={move_ok} chat={chat_ok}")
             return ("PASS" if ok else "FAIL"), details
     except Exception as e:  # noqa: BLE001

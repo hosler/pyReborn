@@ -20,6 +20,7 @@ import pygame
 
 from . import Client
 from .gani import GaniParser, AnimationState
+from .versions import profile_for
 from .sprites import SpriteManager, TilesetManager, create_placeholder_sprite, create_shadow_sprite
 from .sounds import SoundManager, preload_common_sounds
 from .inventory_ui import InventoryUI, HeartDisplay
@@ -212,7 +213,8 @@ class GameClient(
         # layout in some ranges (GTA's pond/fountain water drew as bricks),
         # so base classic sessions on the real sheet: local copy if present,
         # and fetch the server's authoritative one either way.
-        if str(getattr(self.client, "version", "")).startswith("2."):
+        profile = profile_for(str(getattr(self.client, "version", "")))
+        if profile is not None and profile.classic_tileset:
             self.tileset_mgr.default_tileset = "pics1.png"
             try:
                 if not self.sprite_mgr.load_sheet("pics1.png"):

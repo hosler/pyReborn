@@ -109,7 +109,8 @@ def test_coordinates_map_music_camera_and_nearest_players():
         2: SimpleNamespace(x=133, y=69, account="far", nickname="Far"),
         1: SimpleNamespace(x=131, y=65, account="near", nickname="Near"),
     }
-    client = SimpleNamespace(player=local, players=players)
+    client = SimpleNamespace(player=local, players=players, gmap_width=3,
+                             gmap_grid={(2, 1): "Seg.nw"})
     camera = SimpleNamespace(zoom=1.0,
                              world_to_screen=lambda x, y: (x * 16 + 5, y * 16 + 7))
     rt = ClientGS2(client)
@@ -117,7 +118,7 @@ def test_coordinates_map_music_camera_and_nearest_players():
                                     sound_mgr=SimpleNamespace(_current_music="theme.ogg"))
     assert call(rt, "screenx", [2]) == 37
     assert call(rt, "screeny", [3]) == 55
-    assert call(rt, "getmapx") == 2 and call(rt, "getmapy") == 1
+    assert call(rt, "getmapx", ["seg.nw"]) == 2 and call(rt, "getmapy", ["seg.nw"]) == 1
     assert call(rt, "getmusicfilename") == "theme.ogg"
     # players[] INDICES (0 = us), nearest first: we stand at the probe point
     # and player 1 is nearer than player 2. players{} insertion order gives

@@ -239,11 +239,22 @@ def handle_warp_failed(client, data):
     # level/position optimistically, so restore the pre-warp snapshot or
     # we'd be stranded reporting a phantom level the server never put us
     # in (its authoritative state still has us in the old level).
-    # NB: gs2emu does NOT send this for a bad PLI_LEVELWARP - that
-    # rejection is detected in entities.handle_player_props instead.
+    # Since f98c1d55 a reference server with an NPC server and
+    # clientsidelinks off answers EVERY PLI_LEVELWARP this way and does
+    # nothing else (PlayerClientPackets.cpp:65-68); the level name is the one
+    # we sent, which a server may echo in another case. Other bad warps (a
+    # level that does not exist) send nothing and are detected in
+    # entities.handle_player_props instead.
     failed_level = data.decode('latin-1', errors='replace').strip()
     if (client._awaiting_warp_confirm
-            and failed_level == client._awaiting_warp_confirm):
+            and same_level(failed_level, client._awaiting_warp_confirm)):
+        client._restore_failed_warp("PLO_WARPFAILED")
+    elif (failed_level and client._warp_fallback and client._warp_echo
+          and same_level(failed_level, client._warp_echo[0])
+          and (client.clock.frame_now() - client._warp_echo[1]
+               <= client.WARP_ECHO_MAX_AGE_S)):
+        # A held-level warp was entered locally (warp_to_level) and the
+        # server now refuses it.
         client._restore_failed_warp("PLO_WARPFAILED")
     elif not failed_level:
         # An EMPTY level name never refers to one of our warps (we
@@ -365,6 +376,7 @@ def _own_warp_moves_targets(client, level):
 
 @handles(PacketID.PLO_PLAYERWARP)
 def handle_player_warp(client, data):
+    client.expire_stale_warp()
     # Player warp/spawn position (packet 14) - non-GMAP levels
     warp = parse_playerwarp(data)
     if warp:
@@ -386,6 +398,7 @@ def handle_player_warp(client, data):
 
 @handles(PacketID.PLO_PLAYERWARP2)
 def handle_player_warp2(client, data):
+    client.expire_stale_warp()
     # Player warp with GMAP position (packet 49)
     warp = parse_playerwarp2(data)
     if warp:

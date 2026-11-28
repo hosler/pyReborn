@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from reborn_protocol import PLPROP
 from reborn_protocol.props import PLAYER_PROPS, encode_value
 
 from .colors_width import colors_len_in_force
+from .packet_codec.common import RUPEES_MAX, RUPEES_PROP3_MAX
 from .packets import PacketID, build_chat, build_player_chat
 
 
@@ -56,8 +58,17 @@ class AppearanceMixin:
         """Send one appearance property through the normal player-props path."""
         if not self.connected or not self._authenticated:
             return False
+        extra = b""
+        if prop_id == PLPROP.RUPEESCOUNT and int(value) > RUPEES_PROP3_MAX:
+            # Prop 3 holds 21 bits. A larger count goes in GRALATS2 (prop 83,
+            # five bytes, to 999,999,999) right after a capped prop 3; the
+            # prop is not sent otherwise because older servers do not know it.
+            extra = bytes([PLPROP.GRALATS2 + 32]) + encode_value(
+                PLAYER_PROPS[PLPROP.GRALATS2], min(int(value), RUPEES_MAX))
+            value = RUPEES_PROP3_MAX
         payload = bytes([prop_id + 32]) + encode_value(
-            PLAYER_PROPS[prop_id], value, colors_len=colors_len_in_force(self))
+            PLAYER_PROPS[prop_id], value, colors_len=colors_len_in_force(self)
+        ) + extra
         return self._protocol.send_packet(PacketID.PLI_PLAYERPROPS, payload)
 
     @staticmethod

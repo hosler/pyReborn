@@ -272,7 +272,8 @@ def _client_snapshot(client: Any, auto_retry: bool, version: str) -> dict[str, A
     result = {
         "reachable": True,
         "login": "accepted" if authenticated else "rejected",
-        "negotiated_version": version if authenticated else None,
+        "negotiated_version": (getattr(client, "version", version) if authenticated
+                               else None),
         "encryption_gen": handshake_gen,
         "auto_retry": auto_retry,
         "packet_counts": received,

@@ -179,7 +179,11 @@ class WarpMixin:
         # from before the server processed this warp would be mis-attributed
         # to the new level. On the confirming PLO_LEVELNAME we re-reset to
         # purge them (TCP order guarantees they arrive before it).
-        if not in_grid(self.gmap_grid, level_name):
+        if in_grid(self.gmap_grid, level_name):
+            # A new warp supersedes an unanswered one.
+            self._awaiting_warp_confirm = ""
+            self._warp_fallback = None
+        else:
             self._awaiting_warp_confirm = level_name
             self._warp_fallback = pre_warp_state
             if level_name != pre_warp_state[0]:
@@ -199,6 +203,16 @@ class WarpMixin:
             return False
         # The warp ends this tick's movement (see Client.movement_batch).
         self.end_tick_movement()
+        # A level we hold is entered at once: the reference client sends the
+        # mod-time warp and runs enterServerLevel itself (TClient.cpp:1346-1362),
+        # and a server whose cache time matches sends no static block
+        # (PlayerClient.cpp sendStaticLevelData), so no PLO_LEVELNAME comes
+        # to tell us. Leaving the loaded gmap for a plain level is part of it.
+        if not hop and not same_map and has_level(self.levels, level_name):
+            if self.gmap_width > 0 and not in_grid(self.gmap_grid, level_name):
+                self._exit_gmap(level_name)
+            # Nothing may come back to confirm it (expire_stale_warp drops the
+            # pending confirmation after WARP_ECHO_MAX_AGE_S).
         if hop:
             # Same local arrival as a walked hop; no warp was sent, so the
             # server sends no echo to absorb.
@@ -352,6 +366,17 @@ class WarpMixin:
         self._warp_echo = None
         return self.clock.frame_now() - sent_at <= self.WARP_ECHO_MAX_AGE_S
 
+    def expire_stale_warp(self) -> None:
+        """Drop a pending warp confirmation that never came. A server that
+        holds the level's cache time sends nothing for a held-level warp
+        (PlayerClient.cpp sendStaticLevelData), so the confirmation can stay
+        open; a server warp long after it is not a rejection of it."""
+        echo = self._warp_echo
+        if (self._awaiting_warp_confirm and echo
+                and self.clock.frame_now() - echo[1] > self.WARP_ECHO_MAX_AGE_S):
+            self._awaiting_warp_confirm = ""
+            self._warp_fallback = None
+
     def _restore_failed_warp(self, reason: str) -> None:
         """Roll back the optimistic state flip from warp_to_level after the
         server rejected the warp. The server's authoritative state never
@@ -369,6 +394,9 @@ class WarpMixin:
         logger.info("Warp to %r rejected by server (%s); restoring %r",
                     target, reason, prev_level)
         self._current_level_name = prev_level
+        # A held-level warp left the gmap locally (warp_to_level); put the
+        # world grid back when the rollback returns us to one of its segments.
+        self.restore_known_gmap(prev_level)
         self._level_scope = prev_level
         self._level_scope_segment = prev_level
         self._npc_level = prev_level
