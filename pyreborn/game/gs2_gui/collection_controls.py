@@ -806,7 +806,7 @@ class GuiTextListCtrl(GuiControl):
             # dimmed (the reference's fontColorNA) and is unselectable
             active = self._row_member(row, "active")
             if to_num(self._row_member(row, "flickering", 0.0)) \
-                    and (pygame.time.get_ticks() // 500) % 2:
+                    and (self.ticks_ms() // 500) % 2:
                 continue
             # GuiTextListCtrl::onRenderCell (gui/GuiTextListCtrl.cpp:396-433):
             # an ordinary active row's text is the profile's fontcolorhl, a

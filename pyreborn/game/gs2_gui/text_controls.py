@@ -611,7 +611,7 @@ class GuiTextEditCtrl(GuiTextCtrl):
             _fill_rect(surf, prof.title_bg, box)
             surf.blit(font.render(chosen, True, prof.fg_hl or prof.fg),
                       (sx, ty))
-        if self.focused and (pygame.time.get_ticks() // 500) % 2 == 0:
+        if self.focused and (self.ticks_ms() // 500) % 2 == 0:
             cx = r.x + 4 + font.size(shown)[0]
             pygame.draw.line(surf, prof.fg, (cx, r.y + 3), (cx, r.bottom - 3), 1)
 

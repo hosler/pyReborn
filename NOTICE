@@ -15,3 +15,12 @@ pyreborn3d/content/dts.py (the .dts reader)
   Upstream licence: Apache License, Version 2.0 (full text in LICENSES/Apache-2.0.txt)
   The upstream file itself cites the Torque3D shape reader (MIT) as its layout source.
   Changes: rewritten in Python; hostile-input limits, a time bound and numpy output arrays are additions.
+
+pyreborn3d/motion.py (movement interpolation of other objects)
+  Ported from third-party/graal-client-repro/common/cpp/graal3dengine/render/motion.cpp
+  Upstream project: graal-client-repro, https://github.com/squirelworks/graal-client-repro
+  Upstream licence: Apache License, Version 2.0 (full text in LICENSES/Apache-2.0.txt)
+  Changes: rewritten in Python; the glide rule (from the drawn position to each new target over the time since the
+  previous target, clamped to 0.05 to 1.0 s) follows the upstream file; the target comes from the received
+  transform instead of a movement record, rotation glides, a teleport or a long silence snaps, and a late update
+  is extrapolated for at most 0.15 s.

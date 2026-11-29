@@ -992,6 +992,13 @@ class GuiControl(GS2Object):
         gui/GuiControlProfileProperties.cpp:618 -- which re-overrides this)."""
         return
 
+    def ticks_ms(self) -> int:
+        """Milliseconds for blink phases: the owning manager's input source,
+        or pygame's counter for a control with no manager."""
+        if self._manager is not None:
+            return self._manager.input_source.ticks()
+        return pygame.time.get_ticks()
+
     def resolve_profile(self) -> GuiProfile:
         """This control's effective style: the referenced profile's
         inheritance chain merged over builtin field data (see the module's

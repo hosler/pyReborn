@@ -196,6 +196,14 @@ class World:
             obj.position = sanitize.checked_vec3(position, obj.position, sanitize.POSITION_LIMIT)
             self._notify("object_updated", obj.index)
 
+    def set_own_transform(self, position: Vec3, axis: Vec3, angle: float) -> None:
+        """Record the facing the client itself chose, with its position (the link sends both)."""
+        obj = self.control_object
+        if obj is not None:
+            obj.axis = sanitize.checked_vec3(axis, obj.axis, 1.0)
+            obj.angle = sanitize.checked_angle(angle, obj.angle)
+        self.set_own_position(position)
+
     # -- applying link events -------------------------------------------------
 
     def apply(self, event: Any) -> None:

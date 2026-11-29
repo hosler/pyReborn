@@ -144,10 +144,11 @@ FRAME_READS = {
 DIRECT_READS = {
     ("game/ui.py", "_draw", 1,
      "TextInput caret blink phase: a widget draw with no clock path"),
-    ("game/gs2_gui/text_controls.py", "_draw_self", 1,
-     "GS2 text-edit caret blink phase: a widget draw with no clock path"),
-    ("game/gs2_gui/collection_controls.py", "_draw_self", 1,
-     "GS2 textlist row flicker phase: a widget draw with no clock path"),
+    ("game/gs2_gui/base.py", "ticks_ms", 1,
+     "GS2 caret/row-flicker blink phase for a control with no manager: "
+     "a widget draw with no clock path (a manager supplies its input source's clock)"),
+    ("game/gs2_gui/input_source.py", "ticks", 1,
+     "default GUI input source: pygame's tick counter, as the manager always read it"),
     ("game/gs2_gui/manager.py", "_ticks", 1,
      "fallback for a GUI manager with no owning runtime; "
      "GS2GuiManager.now_ms reads the client clock first"),

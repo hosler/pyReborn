@@ -15,6 +15,7 @@ from .profiles import (
 )
 from .skins import _Skin
 from .text_controls import GuiScrollCtrl, GuiTextEditCtrl
+from .input_source import PygameInputSource
 from .basic_controls import GuiButtonBaseCtrl, GuiButtonCtrl, GuiWindowCtrl
 from .popup_controls import GuiPopUpEditCtrl
 from .profiles import _DEFAULT_PROFILE_NAME  # noqa: F401  - kept: original import block (star-import consumers rely on it)
@@ -50,8 +51,12 @@ class GS2GuiManager:
     rest of gs2_client.py's host objects and in case a future control type
     needs client/file access (e.g. downloading a not-yet-cached bitmap)."""
 
-    def __init__(self, rt2=None):
+    def __init__(self, rt2=None, input_source=None):
         self.rt2 = rt2
+        #: host input state (pointer, modifiers, cursor, clock); the default
+        #: reads pygame's globals, a windowless host passes its own
+        self.input_source = (input_source if input_source is not None
+                             else PygameInputSource())
         self.roots: List[GuiControl] = []
         self._named: Dict[str, GuiControl] = {}
         self._construction_stack: List[GuiControl] = []
@@ -121,7 +126,7 @@ class GS2GuiManager:
         screen (graal-loginserver weapon-Rescripted_Serverlist.txt:379)."""
         self.cursor_on = bool(on)
         try:
-            pygame.mouse.set_visible(self.cursor_on)
+            self.input_source.set_cursor_visible(self.cursor_on)
         except Exception:      # no display yet / headless SDL driver
             log_swallowed(logger, level=logging.DEBUG)
 
@@ -518,7 +523,7 @@ class GS2GuiManager:
     def start_control_drag(self, ctrl: GuiControl) -> None:
         """Arm reference-style script dragging when button zero is down."""
         try:
-            down = pygame.mouse.get_pressed()[0]
+            down = self.input_source.mouse_pressed()[0]
         except Exception:
             log_swallowed(logger, level=logging.DEBUG)
             down = False
@@ -757,7 +762,11 @@ class GS2GuiManager:
         """Milliseconds on the client's clock (the one time source), or on
         pygame's tick counter for a manager with no runtime clock."""
         clock = getattr(getattr(self.rt2, 'client', None), 'clock', None)
-        return clock.frame_now_ms() if clock is not None else _ticks()
+        if clock is not None:
+            return clock.frame_now_ms()
+        if type(self.input_source) is PygameInputSource:
+            return _ticks()         # the patchable module-level counter
+        return self.input_source.ticks()
 
     def tick(self, seconds: Optional[float] = None) -> None:
         now = self.now_ms()
@@ -1061,7 +1070,7 @@ class GS2GuiManager:
         (GuiControl::sendMouseEvent, GuiControl.cpp:2079-2082,
         asm-verified)."""
         try:
-            mods = pygame.key.get_mods()
+            mods = self.input_source.key_mods()
         except Exception:                      # no keyboard subsystem
             log_swallowed(logger, level=logging.DEBUG)
             mods = 0
@@ -1291,7 +1300,7 @@ class GS2GuiManager:
         return True
 
     def _on_wheel(self, event) -> bool:
-        pos = getattr(event, "pos", None) or pygame.mouse.get_pos()
+        pos = getattr(event, "pos", None) or self.input_source.mouse_pos()
         node = self.hit_test(pos)
         visited = set()
         for _ in range(_MAX_PARENT_DEPTH):

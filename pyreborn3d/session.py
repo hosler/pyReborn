@@ -21,11 +21,12 @@ from collections import deque
 from itertools import islice
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set
 
-from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated, Link3D,
-                                    LinkState, LoginStep, Rejected, TextChannelMessage)
+from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated,
+                                    Link3D, LinkState, LoginStep, Rejected, TextChannelMessage)
 from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
 
 from .sanitize import MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
+from .chat import compose_line
 from .transport import UdpTransport
 from .world import Vec3, World
 
@@ -227,6 +228,48 @@ class Session3D:
         if self.link is not None:
             self.link.set_position(position)
         self.world.set_own_position(position)
+
+    def set_own_transform(self, position: Vec3, yaw: float) -> None:
+        """Report the own object's position and facing (yaw about +z, the engine's own sense of turning).
+
+        A GameObject control object goes out through ``set_transform``, a Camera control object through
+        ``set_camera_transform``.
+        """
+        link = self.link
+        if link is not None:
+            g = link.ghosts.get(link.control_index)
+            if g is not None and g.class_name == "GameObject":
+                link.set_transform(position, (0.0, 0.0, 1.0), float(yaw))
+            elif g is not None and g.class_name == "Camera":
+                link.set_camera_transform(position, (0.0, 0.0, 1.0), float(yaw))
+        self.world.set_own_transform(position, (0.0, 0.0, 1.0), float(yaw))
+
+    def say(self, text: object) -> str:
+        """Send a typed chat line: sanitised and capped, in the own object's update (UDP) and, when a TCP
+        session is up, as ordinary chat (the guide's "typed chat: the TCP side, as in 2D"). Returns the line sent
+        ("" when there was nothing to send)."""
+        line = compose_line(text)
+        if not line:
+            return ""
+        if self.link is not None:
+            self.link.set_chat(line)
+        if self.client is not None and self.tcp_logged_in and not self.tcp_lost:
+            try:
+                self.client.say(line)
+            except Exception as exc:     # a dropped socket must not end the frame loop
+                self.note("tcp chat failed: %s" % clean_text(exc, 100))
+        obj = self.world.control_object
+        if obj is not None:
+            obj.chat = line
+        return line
+
+    def clear_chat(self) -> None:
+        """Blank the own object's chat field (the bubble times out)."""
+        if self.link is not None:
+            self.link.set_chat("")
+        obj = self.world.control_object
+        if obj is not None:
+            obj.chat = ""
 
     # -- assets ---------------------------------------------------------------
 

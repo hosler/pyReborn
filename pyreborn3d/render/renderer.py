@@ -6,12 +6,15 @@ chunks the world marked dirty, then draws sky, terrain, objects, labels and the 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import moderngl
 import numpy as np
 
 from . import space
+from .. import figure
+from ..controls import sample_terrain
 from .gpu_assets import GpuAssets
 from .sky_box import SKY_FACES, build_sky_faces
 from ..content.assets import AssetStore
@@ -20,6 +23,11 @@ from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, shape_color
 from .terrain_mesh import TEXTURE_SQUARES, build_chunk_mesh, textured_groups, with_neighbours
 from .text import render_block, render_text
 
+#: The blob shadow under a player: radius in character heights, its colour, and the lift above the ground.
+SHADOW_RADIUS = 0.38
+SHADOW_RGBA = (0.0, 0.0, 0.0, 0.42)
+SHADOW_LIFT = 0.03
+SHADOW_SEGMENTS = 24
 DEFAULT_SKY = (0.55, 0.70, 0.90)
 DEFAULT_VISIBLE_DISTANCE = 1000.0
 #: The real client starts fog at this share of the visible distance; ours begins gradually.
@@ -65,6 +73,18 @@ void main() {
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(rgb, u_fog_color, f), 1.0);
 }
+"""
+_FLAT_VERT = """
+#version 330
+uniform mat4 u_vp; uniform vec3 u_origin; uniform float u_radius;
+in vec3 in_pos;
+void main() { gl_Position = u_vp * vec4(u_origin + in_pos * vec3(u_radius, u_radius, 1.0), 1.0); }
+"""
+_FLAT_FRAG = """
+#version 330
+uniform vec4 u_rgba;
+out vec4 f_color;
+void main() { f_color = u_rgba; }
 """
 _TERRAIN_VERT = """
 #version 330
@@ -181,6 +201,23 @@ void main() {
 """
 
 
+@dataclass
+class SceneView:
+    """What the app adds to one frame: drawn poses, the object to hide, the box unit, and the chat panels.
+
+    ``poses`` maps ghost index to the ``(position, angle)`` to draw instead of the world's received transform
+    (the glide of other objects, the walker's own pose). ``hide_index`` is not drawn (the own avatar in first
+    person). ``box_unit`` is the edge of a box for a shape-less object with no scale (the character height).
+    """
+
+    poses: Dict[int, Tuple[Tuple[float, float, float], float]] = field(default_factory=dict)
+    hide_index: int = -1
+    own_index: int = -1      # no name label or chat bubble over the own avatar (the real client draws none)
+    box_unit: float = 0.0
+    chat_lines: Sequence[str] = ()
+    entry_line: str = ""
+
+
 def _set(prog: moderngl.Program, name: str, value: Any) -> None:
     if name in prog:
         uniform = prog[name]
@@ -234,6 +271,7 @@ class Renderer:
         self.shape_prog = ctx.program(vertex_shader=_SHAPE_VERT, fragment_shader=_SHAPE_FRAG)
         self.terrain_prog = ctx.program(vertex_shader=_TERRAIN_VERT, fragment_shader=_TERRAIN_FRAG)
         self.skybox = ctx.program(vertex_shader=_SKYBOX_VERT, fragment_shader=_SKYBOX_FRAG)
+        self.flat = ctx.program(vertex_shader=_FLAT_VERT, fragment_shader=_FLAT_FRAG)
         self.gpu = GpuAssets(ctx, self.shape_prog, assets)
         self._sky_vaos = [ctx.vertex_array(self.skybox, [(ctx.buffer(data.tobytes()), "3f 2f 1f", "in_pos", "in_uv",
                                                           "in_fog")]) for data in build_sky_faces()]
@@ -246,6 +284,12 @@ class Renderer:
         self.sky_vao = ctx.vertex_array(self.sky, [(self._tri_vbo, "2f", "in_pos")])
         verts, idx = box_mesh()
         self.box = _Mesh(ctx, self.lit, verts, idx)
+        ring = [(0.0, 0.0, 0.0)] + [(math.cos(math.tau * k / SHADOW_SEGMENTS), math.sin(math.tau * k / SHADOW_SEGMENTS), 0.0)
+                                    for k in range(SHADOW_SEGMENTS)]
+        disc = [i for k in range(SHADOW_SEGMENTS) for i in (0, 1 + k, 1 + (k + 1) % SHADOW_SEGMENTS)]
+        self.disc = _Mesh(ctx, self.flat, np.array(ring, dtype=np.float32), np.array(disc, dtype=np.uint16),
+                          layout=("3f", ("in_pos",)))
+        self._figures: Dict[float, List[figure.Part]] = {}
         self.chunks: Dict[Tuple[int, int], _Mesh] = {}
         self.chunk_groups: Dict[Tuple[int, int], List[Tuple[int, int, _Mesh]]] = {}
         self._terrain_textures: frozenset = frozenset()
@@ -255,6 +299,8 @@ class Renderer:
         self._hud_key: Optional[Tuple[str, ...]] = None
         self._hud: Optional[Tuple[moderngl.Texture, int, int]] = None
         self._eye_xy = (0.0, 0.0)
+        self._view = SceneView()
+        self._panel: Dict[str, Tuple[Tuple[str, ...], Any]] = {}
         self.triangles = 0
         self.labels_drawn = 0
         self.objects_drawn = 0
@@ -327,7 +373,8 @@ class Renderer:
     # -- drawing --------------------------------------------------------------
 
     def render(self, world: Any, camera: space.Camera, size: Tuple[int, int], fbo: moderngl.Framebuffer,
-               hud_lines: Sequence[str] = ()) -> None:
+               hud_lines: Sequence[str] = (), view: Optional[SceneView] = None) -> None:
+        self._view = view if view is not None else SceneView()
         ctx = self.ctx
         width, height = size
         aspect = width / max(height, 1)
@@ -374,6 +421,7 @@ class Renderer:
         self._draw_textured_terrain(world, eye, horizon, fog_end, vp)
 
         objects = self._visible_objects(world, eye)
+        self._draw_shadows(world, objects, vp)
         self._draw_objects(world, objects)
 
         ctx.enable(moderngl.BLEND)
@@ -382,6 +430,7 @@ class Renderer:
         self._draw_labels(objects, vp, eye, size, camera.near)
         ctx.disable(moderngl.DEPTH_TEST)
         self._draw_hud(hud_lines, size)
+        self._draw_chat_panels(self._view, size)
         ctx.depth_mask = True
 
     def _draw_textured_terrain(self, world: Any, eye: np.ndarray, fog: Tuple[float, float, float], fog_end: float,
@@ -431,14 +480,79 @@ class Renderer:
 
     def _visible_objects(self, world: Any, eye: np.ndarray) -> List[Any]:
         """The nearest MAX_OBJECTS visible GameObjects with finite positions, nearest first."""
-        objs = [o for o in world.objects.values() if o.class_name == "GameObject" and not o.flags & FLAG_HIDDEN]
+        hide = self._view.hide_index
+        objs = [o for o in world.objects.values()
+                if o.class_name == "GameObject" and not o.flags & FLAG_HIDDEN and o.index != hide]
         if not objs:
             return objs
-        pos = np.asarray([o.position for o in objs], dtype=np.float64)
+        pos = np.asarray([self._pose(o)[0] for o in objs], dtype=np.float64)
         d2 = ((pos - eye) ** 2).sum(axis=1)
         d2[~np.isfinite(d2)] = np.inf
         order = np.argsort(d2, kind="stable")[:MAX_OBJECTS]
         return [objs[i] for i in order if np.isfinite(d2[i])]
+
+    def _pose(self, obj: Any) -> Tuple[Tuple[float, float, float], float]:
+        return self._view.poses.get(obj.index, (obj.position, obj.angle))
+
+    def _box_geometry(self, obj: Any) -> Tuple[Tuple[float, float, float], float, float]:
+        """(scale, z lift, half height) of the box drawn for ``obj`` when it has no shape."""
+        unit = self._view.box_unit
+        if any(obj.scale) or unit <= 0:
+            sz = obj.scale[2] if any(obj.scale) else 1.0
+            return obj.scale, 0.0, BOX_EXTENT * sz / 2.0
+        k = unit / BOX_EXTENT
+        lift = unit / 2.0 if obj.nickname else 0.0    # a player's origin is at its feet
+        return (k, k, k), lift, lift + unit / 2.0
+
+    def _is_player(self, obj: Any) -> bool:
+        return bool(obj.nickname) or obj.index == self._view.own_index
+
+    def _draw_shadows(self, world: Any, objects: List[Any], vp: np.ndarray) -> None:
+        """A dark translucent disc on the ground under every player, so feet contact and movement read."""
+        unit = self._view.box_unit
+        players = [o for o in objects if self._is_player(o)] if unit > 0 else []
+        if not players:
+            return
+        ctx = self.ctx
+        ctx.enable(moderngl.BLEND)
+        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        ctx.disable(moderngl.CULL_FACE)
+        ctx.depth_mask = False
+        _set(self.flat, "u_vp", space.gl_bytes(vp))
+        _set(self.flat, "u_rgba", SHADOW_RGBA)
+        radius = SHADOW_RADIUS * unit
+        for obj in players[:MAX_LABELS]:
+            x, y, z = self._pose(obj)[0]
+            heights = [sample_terrain(world.terrain, x + dx, y + dy).height
+                       for dx, dy in ((0.0, 0.0), (radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius))]
+            heights = [h for h in heights if h is not None]
+            ground = max(heights) if heights else z          # no terrain under it: the plane of its feet
+            if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(ground)):
+                continue
+            _set(self.flat, "u_origin", (float(x), float(y), float(ground + SHADOW_LIFT * unit)))
+            _set(self.flat, "u_radius", float(radius))
+            self.disc.vao.render(moderngl.TRIANGLES)
+        ctx.depth_mask = True
+        ctx.enable(moderngl.CULL_FACE)
+        ctx.disable(moderngl.BLEND)
+
+    def _draw_figure(self, obj: Any, pos: Tuple[float, float, float], angle: float, color: Tuple[float, float, float]) -> None:
+        """The stand-in person: boxes (legs, torso, arms, head, nose, chest plate), the front toward the heading."""
+        unit = self._view.box_unit
+        parts = self._figures.get(unit)
+        if parts is None:
+            parts = self._figures[unit] = figure.figure_parts(unit)
+            if len(self._figures) > 8:
+                self._figures.pop(next(iter(self._figures)))
+        rot = space.axis_angle_matrix((0.0, 0.0, 1.0), angle)
+        for part in parts:
+            c = rot @ np.asarray(part.center) + np.asarray(pos)
+            scale = tuple(v / BOX_EXTENT for v in part.size)
+            _set(self.lit, "u_model", space.gl_bytes(space.model_matrix(c, (0.0, 0.0, 1.0), angle, scale)))
+            _set(self.lit, "u_normal", space.gl_bytes(space.normal_matrix((0.0, 0.0, 1.0), angle, scale)))
+            _set(self.lit, "u_tint", color if part.role == "body" else figure.ROLE_COLORS[part.role])
+            self.box.vao.render(moderngl.TRIANGLES)
+            self.draw_calls += 1
 
     def _draw_objects(self, world: Any, objects: List[Any]) -> None:
         self.objects_drawn = 0
@@ -446,8 +560,9 @@ class Renderer:
         self.draw_calls = 0
         lit = 1.0 if world.sun is not None else 0.0
         for obj in objects:
-            model = space.model_matrix(obj.position, obj.axis, obj.angle, obj.scale)
-            normal = space.normal_matrix(obj.axis, obj.angle, obj.scale)
+            pos, angle = self._pose(obj)
+            model = space.model_matrix(pos, obj.axis, angle, obj.scale)
+            normal = space.normal_matrix(obj.axis, angle, obj.scale)
             if not (np.isfinite(model).all() and np.isfinite(normal).all()):
                 continue    # never let a non-finite value reach a matrix
             shape = self.gpu.shape(obj.shape) if obj.shape else None
@@ -459,6 +574,14 @@ class Renderer:
                 continue
             own = obj.index == world.control_index
             color = OWN_COLOR if own else shape_color(obj.shape or obj.name)
+            if (self._is_player(obj) and self._view.box_unit > 0 and not any(obj.scale)
+                    and self.draw_calls + len(figure.ROLE_COLORS) + 5 <= MAX_DRAW_CALLS):
+                self._draw_figure(obj, pos, angle, color)
+                self.objects_drawn += 1
+                continue
+            bscale, lift, _half = self._box_geometry(obj)
+            model = space.model_matrix((pos[0], pos[1], pos[2] + lift), obj.axis, angle, bscale)
+            normal = space.normal_matrix(obj.axis, angle, bscale)
             _set(self.lit, "u_model", space.gl_bytes(model))
             _set(self.lit, "u_normal", space.gl_bytes(normal))
             _set(self.lit, "u_tint", color)
@@ -491,8 +614,12 @@ class Renderer:
         for obj in objects:
             if self.labels_drawn >= MAX_LABELS:
                 break
-            sx, sy, sz = obj.scale if any(obj.scale) else (1.0, 1.0, 1.0)
-            anchor = (obj.position[0], obj.position[1], obj.position[2] + BOX_EXTENT * sz / 2.0 + 0.4)
+            if obj.index == self._view.own_index:
+                continue
+            pos = self._pose(obj)[0]
+            _bs, _lift, half = self._box_geometry(obj)
+            gap = 0.2 * self._view.box_unit if self._view.box_unit > 0 else 0.4
+            anchor = (pos[0], pos[1], pos[2] + half + gap)
             dist = float(np.linalg.norm(np.asarray(anchor) - eye))
             if not dist <= LABEL_MAX_DISTANCE:    # also false for NaN
                 continue
@@ -540,9 +667,46 @@ class Renderer:
         _set(self.overlay, "u_rect", (8.0, 8.0, float(w), float(h)))
         self.overlay_vao.render(moderngl.TRIANGLES)
 
+    def _panel_texture(self, slot: str, lines: Sequence[str], **style: Any) -> Tuple[Any, int, int]:
+        key = tuple(lines)
+        cached = self._panel.get(slot)
+        if cached is None or cached[0] != key:
+            if cached is not None:
+                cached[1][0].release()
+            w, h, data = render_block(lines, **style)
+            tex = self.ctx.texture((w, h), 4, data)
+            tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            cached = self._panel[slot] = (key, (tex, w, h))
+        return cached[1]
+
+    def _blit_panel(self, tex: Any, w: int, h: int, x: float, y: float, size: Tuple[int, int]) -> None:
+        tex.use(0)
+        _set(self.overlay, "u_viewport", (float(size[0]), float(size[1])))
+        _set(self.overlay, "u_rect", (x, y, float(w), float(h)))
+        self.overlay_vao.render(moderngl.TRIANGLES)
+
+    def _draw_chat_panels(self, view: SceneView, size: Tuple[int, int]) -> None:
+        """The chat scrollback in the bottom-left corner and, while typing, the entry line along the bottom."""
+        width, height = size
+        entry_h = 0
+        if view.entry_line:
+            tex, w, h = self._panel_texture("entry", [view.entry_line], size=24, background=(0, 0, 0, 200))
+            entry_h = h + 8
+            self._blit_panel(tex, min(max(w, 320), width - 16), h, 8.0, float(height - entry_h), size)
+        elif "entry" in self._panel:
+            self._panel.pop("entry")[1][0].release()
+        if view.chat_lines:
+            tex, w, h = self._panel_texture("chat", list(view.chat_lines), size=22, color=(255, 240, 170))
+            self._blit_panel(tex, w, h, 8.0, float(height - entry_h - h - 8), size)
+        elif "chat" in self._panel:
+            self._panel.pop("chat")[1][0].release()
+
     def release(self) -> None:
+        for _key, (tex, _w, _h) in self._panel.values():
+            tex.release()
+        self._panel.clear()
         self.gpu.release()
-        for mesh in list(self.chunks.values()) + [self.box] + [g for gs in self.chunk_groups.values() for _a, _b, g in gs]:
+        for mesh in list(self.chunks.values()) + [self.box, self.disc] + [g for gs in self.chunk_groups.values() for _a, _b, g in gs]:
             mesh.release()
         self.chunks.clear()
         self.chunk_groups.clear()
