@@ -20,13 +20,13 @@ name; the cache's own bookkeeping (``index.json``) is never a candidate for eith
 """
 from __future__ import annotations
 
-import re
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from typing import Deque, Dict, List, Optional, Tuple
 
+from ..sanitize import MAX_TEXTURES_PER_SHAPE, STEM_OK as _STEM_OK, image_key, texture_request_name
 from .images import Image, load_image
 from .dts import load_dts
 from .three_ds import MAX_FILE_BYTES as MAX_SHAPE_BYTES, Shape3D, load_3ds
@@ -44,18 +44,27 @@ FRAME_BUDGET_S = 0.008
 SHAPE_PARSE_BUDGET_S = 20.0      # session total; real files take 1 to 30 ms each
 IMAGE_PARSE_BUDGET_S = 40.0
 WORKER_PAUSE_S = 0.002           # between files, so the frame thread gets the interpreter
-_STEM_OK = re.compile(r"^[a-z0-9_.\-]{1,100}$")
 SHAPE_EXTENSIONS = (".3ds", ".dts")
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif")
 _Item = Tuple[str, str]
 _MISSING = object()
 
 
-def image_key(name: str) -> str:
-    """The lookup key for a texture name: lower case, no directory, no extension; '' if unusable."""
-    base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
-    stem = base.rsplit(".", 1)[0] if "." in base else base
-    return stem if _STEM_OK.match(stem) and not stem.startswith(".") and ".." not in stem else ""
+def shape_texture_names(shape: Shape3D, limit: int = MAX_TEXTURES_PER_SHAPE) -> List[str]:
+    """Request names for the textures a shape's drawn parts use: usable, distinct, biggest part first,
+    at most ``limit``. A material no part uses is not asked for."""
+    weight: Dict[int, int] = {}
+    for part in shape.parts:
+        weight[part.material] = weight.get(part.material, 0) + len(part.indices)
+    out: List[str] = []
+    for index in sorted(weight, key=lambda i: (-weight[i], i)):
+        if len(out) >= limit:
+            break
+        if 0 <= index < len(shape.materials):
+            key = texture_request_name(shape.materials[index].texture)
+            if key and key not in out:
+                out.append(key)
+    return out
 
 
 def shape_key(name: str) -> str:
@@ -128,6 +137,7 @@ class AssetStore:
         with self._cond:
             while self._done:
                 (kind, key), result, stamp = self._done.popleft()
+                self._wanted.pop((kind, key), None)       # from here a new ask is a new request
                 self._cond.notify()
                 if now - stamp > WANT_TTL_S:
                     continue                          # nobody wants it any more
@@ -206,20 +216,33 @@ class AssetStore:
                 result = self._process(item)       # type: ignore[arg-type]
             except Exception:                      # a hostile file must never end the worker
                 result = None
-            with self._cond:
-                self._inflight = None
-                if self._closed:
-                    return
-                now = time.monotonic()
-                if result is _MISSING:
-                    self._missing_until[item] = now + RETRY_MISSING_S      # type: ignore[index]
-                    self._requests.append(item)                            # type: ignore[arg-type]
-                else:
-                    self._missing_until.pop(item, None)                    # type: ignore[arg-type]
-                    stamp = self._wanted.pop(item, now)                    # type: ignore[arg-type]
-                    if now - stamp <= WANT_TTL_S:
-                        self._done.append((item, result, stamp))           # type: ignore[arg-type]
+            if self._finish(item, result):       # type: ignore[arg-type]
+                return
             time.sleep(WORKER_PAUSE_S)
+
+    def _finish(self, item: _Item, result: object) -> bool:
+        """Record one processed request; True when the store was closed meanwhile.
+
+        A finished result stays in ``_wanted`` until :meth:`take` hands it out. Dropping it here would
+        let the frame thread's next ``want`` of the same name queue a second parse of a file whose
+        first result nobody has taken yet, and a file that fails would be counted failed twice.
+        """
+        with self._cond:
+            self._inflight = None
+            if self._closed:
+                return True
+            now = time.monotonic()
+            if result is _MISSING:
+                self._missing_until[item] = now + RETRY_MISSING_S
+                self._requests.append(item)
+            else:
+                self._missing_until.pop(item, None)
+                stamp = self._wanted.get(item, now)
+                if now - stamp <= WANT_TTL_S:
+                    self._done.append((item, result, stamp))
+                else:
+                    self._wanted.pop(item, None)
+        return False
 
     def _relist(self, now: float) -> None:
         self._listed_at = now
@@ -287,4 +310,5 @@ class AssetStore:
                 self.image_parse_s += spent
 
 
-__all__ = ["AssetStore", "Image", "Shape3D", "image_key", "shape_key", "KIND_SHAPE", "KIND_IMAGE"]
+__all__ = ["AssetStore", "Image", "Shape3D", "image_key", "shape_key", "texture_request_name", "shape_texture_names",
+           "MAX_TEXTURES_PER_SHAPE", "KIND_SHAPE", "KIND_IMAGE"]

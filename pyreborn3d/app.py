@@ -37,6 +37,8 @@ HUD_REFRESH_S = 0.25
 FRAME_TARGET_S = 1.0 / 60.0
 AUTO_VIEW_REFRESH_S = 0.5
 ASSET_WAIT_S = 12.0        # screenshot: how long to wait for the session's file requests
+TEXTURE_SETTLE_S = 3.5      # screenshot: keep rendering this long after the last request or load (a file that
+                           # arrives is found by the store's next listing and retry, up to ~3 s)
 MAX_EXTRA_FRAMES = 600     # screenshot: frames added while the store still has files to load
 
 
@@ -116,6 +118,12 @@ def make_asset_store(args: argparse.Namespace):
     return AssetStore(Path(args.assets) if args.assets else server_cache_dir(args.host, args.port))
 
 
+def attach_textures(renderer, session: Session3D) -> None:
+    """Texture names a loaded shape holds go to the session as file requests; refusals stay refused."""
+    renderer.gpu.texture_sink = session.want_textures
+    renderer.gpu.refused_textures = session.textures_refused
+
+
 def parse_size(text: str) -> Tuple[int, int]:
     w, h = text.lower().split("x")
     return int(w), int(h)
@@ -164,6 +172,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
     store = make_asset_store(args)
     try:
         renderer = Renderer(ctx, store)
+        attach_textures(renderer, session)
         target = OffscreenTarget(ctx, size)
         camera = _make_camera(args)
         guard, auto = FrameGuard(), AutoView(place=not args.camera)
@@ -194,7 +203,13 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
             session.step()
             time.sleep(0.01)
         frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
-        while frames_left > 0 or (extra > 0 and store.busy):
+        settle_until = 0.0
+        while True:
+            now = time.monotonic()
+            if store.busy or not session.assets_idle:
+                settle_until = now + TEXTURE_SETTLE_S    # a shape's textures are asked for once it has loaded
+            if frames_left <= 0 and not (extra > 0 and now < settle_until):
+                break
             frames_left -= 1
             if frames_left < 0:
                 extra -= 1
@@ -217,6 +232,9 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         print("assets: shapes %d loaded %d failed, images %d loaded %d failed; shapes drawn %d" % (
             store.shapes_loaded, store.shapes_failed, store.images_loaded, store.images_failed, renderer.shapes_drawn),
             flush=True)
+        print("textures: %d requested, %d received, %d refused of %d names; files requested %d" % (
+            len(session.textures_requested), len(session.textures_received), len(session.textures_refused),
+            len(session._texture_names), len(session.assets_requested)), flush=True)
         return 0 if got_control or ghosts_only else 2
     finally:
         store.close()      # stops the asset worker
@@ -250,6 +268,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     print("window opened %dx%d; GL renderer: %s | %s"
           % (size[0], size[1], ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
     renderer = Renderer(ctx, make_asset_store(args))
+    attach_textures(renderer, session)
     camera = _make_camera(args)
     guard, auto = FrameGuard(), AutoView(place=not args.camera)
     captured = False

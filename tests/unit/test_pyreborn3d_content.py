@@ -436,6 +436,25 @@ def test_hostile_shape_file_leaves_the_box_and_is_counted(tmp_path):
     renderer.release()
 
 
+def test_a_reask_between_finish_and_take_does_not_queue_a_second_parse(tmp_path):
+    """The worker is stepped by hand: a finished result nobody has taken yet still counts as asked for."""
+    from pyreborn3d.content.assets import AssetStore, KIND_SHAPE
+    store = AssetStore(tmp_path)
+    store._thread = SimpleNamespace()                 # no worker thread: the test plays its part
+    store.want(KIND_SHAPE, "bad.3ds")
+    item = store._next(time.monotonic())
+    assert item == (KIND_SHAPE, "bad.3ds")
+    store._inflight = item
+    assert store._finish(item, None) is False         # parsed and failed, result waiting in _done
+    store.want(KIND_SHAPE, "bad.3ds")                 # the frame thread asks again before it takes
+    assert not store._requests
+    got = store.take()
+    assert got == (KIND_SHAPE, "bad.3ds", None) and store.shapes_failed == 1
+    assert store.take() is None and not store.busy
+    store.want(KIND_SHAPE, "bad.3ds")                 # after the take it is a new request
+    assert list(store._requests) == [item]
+
+
 def test_gpu_shape_cache_evicts_the_oldest(tmp_path, monkeypatch):
     from pyreborn3d.content.assets import AssetStore, KIND_SHAPE
     from pyreborn3d.render import gpu_assets
@@ -516,9 +535,15 @@ def test_terrain_uses_a_loaded_material_texture_and_falls_back_to_height_colours
             world.terrain.dirty.add(key)
         renderer = Renderer(ctx, store)
         target = OffscreenTarget(ctx, size)
-        for _ in range(8):
+        quiet, end = 0, time.monotonic() + 15.0      # the worker decodes the images while frames go by
+        for i in range(4000):
             renderer.update_terrain(world.terrain, (-1000.0, -1000.0), 8, world.materials)
             renderer.render(world, cam, size, target.draw_target, [])
+            if i >= 7:
+                quiet = quiet + 1 if not store.busy else 0
+                if quiet >= 3 or time.monotonic() > end:
+                    break
+                time.sleep(0.004)
         px = np.frombuffer(target.read_rgb(), dtype=np.uint8).reshape(size[1], size[0], 3)
         out = (px[100:150, 60:140].astype(int), len(renderer.chunk_groups))
         renderer.release()

@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from typing import Any, Callable, Deque, Dict, List, Optional, Set
+from itertools import islice
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set
 
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated, Link3D,
                                     LinkState, LoginStep, Rejected, TextChannelMessage)
 from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
 
-from .sanitize import clean_text, parse_materials, usable_asset_name
+from .sanitize import MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
 from .transport import UdpTransport
 from .world import Vec3, World
 
@@ -33,6 +34,8 @@ CLIENT_VERSION = "5.12"
 #: Asset requests on the wire at once, and names remembered in total.
 MAX_ASSETS_IN_FLIGHT = 4
 MAX_ASSET_NAMES = 512
+#: A request that nothing answered for this long stops counting as on the wire.
+ASSET_TIMEOUT_S = 20.0
 PACKET_SERVERLIST_CONNECTED = 190
 
 
@@ -74,6 +77,12 @@ class Session3D:
         self._asset_seen: Set[str] = set()
         self._asset_queue: Deque[str] = deque()
         self._asset_inflight: Set[str] = set()
+        self._inflight_since: Dict[str, float] = {}
+        # Textures that downloaded shapes name (bare lower-cased stems), by outcome.
+        self._texture_names: Set[str] = set()
+        self.textures_requested: List[str] = []
+        self.textures_received: Set[str] = set()
+        self.textures_refused: Set[str] = set()
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -225,7 +234,10 @@ class Session3D:
         obj = state.object if isinstance(state, CameraState) else state
         if isinstance(obj, GameObjectState):
             self._want_asset(obj.shape)
-            self._want_asset(obj.skin)
+            # A skin is never requested for a .3ds shape and draws nothing on a static GameObject
+            # (third-party/Graal_analysis/torque/live-512-gameobject-fields-2026-11-25.md).
+            if not obj.shape.strip().lower().endswith(".3ds"):
+                self._want_asset(obj.skin)
         elif isinstance(state, SkyState):
             for name in state.textures.split(","):
                 self._want_asset(name)
@@ -245,10 +257,36 @@ class Session3D:
         if self.client is not None:
             self._asset_queue.append(name)
 
+    def want_textures(self, names: Iterable[str]) -> None:
+        """Queue the textures a loaded shape names. The names come from inside a downloaded file, so
+        only the first MAX_TEXTURES_PER_SHAPE entries are looked at, each is cleaned like a server-named
+        asset and reduced to the bare lower-cased stem the real client asks for, duplicates and names
+        already asked for are skipped, and the session-wide name cap applies."""
+        for raw in islice(names, MAX_TEXTURES_PER_SHAPE):
+            key = texture_request_name(raw)
+            if not key or key in self._asset_seen:
+                continue
+            if len(self._asset_seen) >= MAX_ASSET_NAMES:
+                return
+            self._texture_names.add(key)
+            self._want_asset(key)
+
+    def _settle_inflight(self, now: float) -> None:
+        for name in list(self._asset_inflight):
+            if self.client.is_file_pending(name) and now - self._inflight_since.get(name, now) < ASSET_TIMEOUT_S:
+                continue
+            self._asset_inflight.discard(name)
+            self._inflight_since.pop(name, None)
+            if name in self._texture_names and not self.client.is_file_pending(name):
+                if self.client.has_file(name):
+                    self.textures_received.add(name)
+                elif self.client.server_refused(name):
+                    self.textures_refused.add(name)     # asked once, never again this session
+
     def _pump_assets(self) -> None:
         if self.client is None or not self.tcp_logged_in or self.tcp_lost:
             return
-        self._asset_inflight = {n for n in self._asset_inflight if self.client.is_file_pending(n)}
+        self._settle_inflight(self.clock())
         while self._asset_queue and len(self._asset_inflight) < MAX_ASSETS_IN_FLIGHT:
             name = self._asset_queue.popleft()
             if self.client.has_file(name):
@@ -256,6 +294,9 @@ class Session3D:
             if self.client.request_file(name):
                 self.assets_requested.append(name)
                 self._asset_inflight.add(name)
+                self._inflight_since[name] = self.clock()
+                if name in self._texture_names:
+                    self.textures_requested.append(name)
 
     @property
     def assets_idle(self) -> bool:
@@ -264,7 +305,10 @@ class Session3D:
 
     def stats(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"assets_wanted": len(self.assets_wanted),
-                               "assets_requested": len(self.assets_requested)}
+                               "assets_requested": len(self.assets_requested),
+                               "textures_requested": len(self.textures_requested),
+                               "textures_received": len(self.textures_received),
+                               "textures_refused": len(self.textures_refused)}
         if self.link is not None:
             out["link"] = dict(vars(self.link.stats))
         if self.transport is not None:

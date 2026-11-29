@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, Callable, List, Optional, Set, Tuple
 
 import moderngl
 import numpy as np
 
-from ..content.assets import FRAME_BUDGET_S, KIND_IMAGE, KIND_SHAPE, SHAPE_EXTENSIONS, AssetStore, image_key, shape_key
+from ..content.assets import FRAME_BUDGET_S, KIND_IMAGE, KIND_SHAPE, SHAPE_EXTENSIONS, AssetStore, image_key, shape_key, shape_texture_names
 from ..content.images import Image
 from ..content.three_ds import MAX_PARTS, Shape3D
 
@@ -65,6 +65,11 @@ class GpuAssets:
         self.texture_bytes = 0
         self._failed_shapes: Set[str] = set()
         self._failed_textures: Set[str] = set()
+        #: Called with the (bounded, sanitised) texture names of each shape that finishes loading; the
+        #: app points it at the session so the names are requested from the server.
+        self.texture_sink: Optional[Callable[[List[str]], None]] = None
+        #: Texture keys the server refused (the session's set): they are not looked for again.
+        self.refused_textures: Set[str] = set()
 
     # -- lookups (never block; request the file when it is not here yet) ------
 
@@ -88,7 +93,7 @@ class GpuAssets:
         if hit is not None:
             self.textures.move_to_end(key)
             return hit[0]
-        if key not in self._failed_textures:
+        if key not in self._failed_textures and key not in self.refused_textures:
             self.store.want(KIND_IMAGE, key)
         return None
 
@@ -130,6 +135,10 @@ class GpuAssets:
                            shape.materials[p.material].color, shape.materials[p.material].texture)
                  for p in shape.parts]
         self.shapes[key] = ShapeGL(parts, (shape.bounds_min, shape.bounds_max))
+        if self.texture_sink is not None:
+            names = shape_texture_names(shape)
+            if names:
+                self.texture_sink(names)    # a texture that lands later is found by the next frame's lookup
         while len(self.shapes) > MAX_SHAPES:
             self.shapes.popitem(last=False)[1].release()
 

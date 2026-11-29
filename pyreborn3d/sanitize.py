@@ -7,6 +7,7 @@ here, in one place.
 from __future__ import annotations
 
 import math
+import re
 import unicodedata
 from typing import Any, List, Sequence, Tuple
 
@@ -22,6 +23,9 @@ SCALE_LIMIT = 1.0e3         # per component, sign kept
 FOV_MAX_DEGREES = 179
 SQUARE_SIZE_MAX = 1024      # metres per terrain square
 CHUNKS_PER_SIDE = 16
+
+MAX_TEXTURES_PER_SHAPE = 128  # texture names one loaded shape may add to the session's requests
+STEM_OK = re.compile(r"^[a-z0-9_.\-]{1,100}$")
 
 Vec3 = Tuple[float, float, float]
 
@@ -104,6 +108,28 @@ def usable_asset_name(name: str) -> bool:
     """A plain file name the server may name: printable ASCII, no path separators, no dot-dot."""
     return (0 < len(name) <= 128 and ".." not in name and "\\" not in name and "/" not in name
             and ":" not in name and all(32 <= ord(c) < 127 for c in name))
+
+
+def image_key(name: str) -> str:
+    """The lookup key for a texture name: lower case, no directory, no extension; '' if unusable."""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return stem if STEM_OK.match(stem) and not stem.startswith(".") and ".." not in stem else ""
+
+
+def texture_request_name(raw: object) -> str:
+    """The name to ask a server for when a downloaded shape names a texture; '' if it is unusable.
+
+    The name comes from INSIDE a hostile file, so it passes the same check as a server-named asset
+    (printable ASCII, no path separator, no colon, no dot-dot, at most 128 characters) and then the
+    stem rules of :func:`image_key`. The real client drops the image extension, lower-cases the name
+    and asks for that bare stem (third-party/Graal_analysis/graal3d/community-guide.md section 5.4;
+    ``lowerName`` and ``lookupTexturePath`` in graal3dengine/render/resources.cpp).
+    """
+    if not isinstance(raw, str):
+        return ""
+    name = raw.strip()
+    return image_key(name) if usable_asset_name(name) else ""
 
 
 def clamp_floats(values: Sequence[float], low: float, high: float) -> Tuple[float, ...]:
