@@ -57,15 +57,22 @@ class FrameGuard:
         self._seen: set = set()
 
     def run(self, what: str, fn: Callable, *args) -> bool:
+        return self._guarded(what, fn, args)[0]
+
+    def call(self, what: str, fn: Callable, args: tuple, default):
+        """Like :meth:`run` for a step with a result: ``default`` comes back when the step raised."""
+        ok, value = self._guarded(what, fn, args)
+        return value if ok else default
+
+    def _guarded(self, what: str, fn: Callable, args: tuple):
         try:
-            fn(*args)
-            return True
+            return True, fn(*args)
         except Exception as exc:
             key = (what, type(exc).__name__, str(exc)[:80])
             if key not in self._seen and len(self._seen) < 50:
                 self._seen.add(key)
                 self._log("%s failed (frame skipped): %s: %s" % (what, type(exc).__name__, clean_text(exc, 200)))
-            return False
+            return False, None
 
 
 class AutoView:
@@ -263,6 +270,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
         settle_until = 0.0
         shots, drawn, last = 0, 0, time.monotonic()
+        frame = Frame()
         demo_end = time.monotonic() + args.demo_seconds + 30.0     # the hard stop if the control object never comes
         while True:
             now = time.monotonic()
@@ -280,7 +288,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                     extra -= 1
             if not session.finished:
                 session.step()
-            frame = play.tick(dt, now)
+            frame = guard.call("simulation", play.tick, (dt, now), frame)
             if frame.controlled:
                 apply_frame(camera, frame, fixed)
             else:
@@ -469,7 +477,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                     elif act == "open_chat" and not session.finished:
                         play.open_chat()
                         set_capture(False)
-            frame = play.tick(dt, now)
+            frame = guard.call("simulation", play.tick, (dt, now), frame)
             if frame.controlled:
                 apply_frame(camera, frame, fixed=False)
             else:

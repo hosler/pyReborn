@@ -235,3 +235,99 @@ def test_offscreen_render_draws_terrain_object_and_label():
     box = px[80:130, 130:190].astype(int)                           # the own object's orange box
     assert ((box[..., 0] > 150) & (box[..., 2] < 80)).any()
     renderer.release()
+
+
+# -- review batch: figure instancing, budgets, shadows over no ground -------------------------------------------
+
+def _crowd_world(n, scale=(0.0, 0.0, 0.0), nickname=True, terrain=True):
+    from pyreborn3d.world import WorldObject
+    world = World()
+    if terrain:
+        world.terrain.square_size = 8
+        for cy in range(2):
+            for cx in range(2):
+                world.terrain.set_chunk(cx, cy, make_chunk(lambda x, y: 224))
+    side = int(math.ceil(math.sqrt(n)))
+    for i in range(n):
+        x, y = -1020.0 + (i % side) * 2.0, -1020.0 + (i // side) * 2.0
+        world.objects[i + 1] = WorldObject(i + 1, "GameObject", name="P%d" % i, nickname=("P%d" % i) if nickname else "",
+                                           position=(x, y, 32.0), scale=scale)
+    world.control_index = 1
+    world.field_of_view = 90
+    return world
+
+
+def test_1024_players_render_fast_within_the_draw_call_budget():
+    import time
+    from pyreborn3d.render.renderer import MAX_DRAW_CALLS, OffscreenTarget, Renderer, SceneView
+    ctx = _egl_context()
+    world = _crowd_world(1024)
+    cam = space.Camera(position=(-1010.0, -1060.0, 40.0), yaw=0.0, pitch=-0.4)
+    size = (320, 200)
+    renderer, target = Renderer(ctx), OffscreenTarget(ctx, size)
+    renderer.update_terrain(world.terrain)
+    view = SceneView(box_unit=1.8)
+    for _ in range(3):
+        renderer.render(world, cam, size, target.draw_target, [], view)
+    ctx.finish()
+    t0 = time.perf_counter()
+    for _ in range(5):
+        renderer.render(world, cam, size, target.draw_target, [], view)
+        ctx.finish()
+    per_frame = (time.perf_counter() - t0) / 5
+    assert renderer.draw_calls <= MAX_DRAW_CALLS and renderer.objects_drawn >= 1000
+    assert per_frame < 0.020, per_frame
+    renderer.release()
+
+
+def test_box_fallback_respects_the_draw_call_budget(monkeypatch):
+    from pyreborn3d.render import renderer as rmod
+    ctx = _egl_context()
+    world = _crowd_world(200, scale=(1.0, 1.0, 1.0), nickname=False)
+    monkeypatch.setattr(rmod, "MAX_DRAW_CALLS", 10)
+    cam = space.Camera(position=(-1010.0, -1060.0, 40.0), yaw=0.0, pitch=-0.4)
+    size = (160, 100)
+    renderer, target = rmod.Renderer(ctx), rmod.OffscreenTarget(ctx, size)
+    renderer.update_terrain(world.terrain)
+    renderer.render(world, cam, size, target.draw_target, [], rmod.SceneView(box_unit=1.8))
+    assert 0 < renderer.draw_calls <= 10
+    renderer.release()
+
+
+def _count_shadow_discs(ctx, world):
+    from pyreborn3d.render.renderer import OffscreenTarget, Renderer, SceneView
+    cam = space.Camera(position=(-1000.0, -1030.0, 40.0), yaw=0.0, pitch=-0.2)
+    size = (160, 100)
+    renderer, target = Renderer(ctx), OffscreenTarget(ctx, size)
+    renderer.update_terrain(world.terrain)
+    count = [0]
+    real = renderer.disc.vao
+
+    class Spy:
+        def render(self, *a, **k):
+            count[0] += 1
+            return real.render(*a, **k)
+    renderer.disc.vao = Spy()
+    renderer.render(world, cam, size, target.draw_target, [], SceneView(box_unit=1.8))
+    renderer.disc.vao = real
+    renderer.release()
+    return count[0]
+
+
+def test_no_shadow_over_a_hole_outside_the_grid_or_a_missing_chunk():
+    ctx = _egl_context()
+    world = _crowd_world(1)
+    assert _count_shadow_discs(ctx, world) == 1                       # on ground: one disc
+    world.objects[1].position = (1.0e6, 1.0e6, 32.0)                   # beyond the 256 x 256 grid
+    assert _count_shadow_discs(ctx, world) == 0
+    holes = _crowd_world(1, terrain=False)
+    holes.terrain.square_size = 8
+    every = [(x, y) for x in range(16) for y in range(16)]
+    for cy in range(2):
+        for cx in range(2):
+            holes.terrain.set_chunk(cx, cy, make_chunk(lambda x, y: 224, holes=every))
+    assert _count_shadow_discs(ctx, holes) == 0
+    missing = _crowd_world(1, terrain=False)
+    missing.terrain.square_size = 8
+    missing.terrain.set_chunk(1, 1, make_chunk(lambda x, y: 224))      # the player stands in chunk (0, 0)
+    assert _count_shadow_discs(ctx, missing) == 0

@@ -332,3 +332,70 @@ def test_routing(kind, chat, gui, kb, free, want):
 def test_routing_rejects_unknown_kind():
     with pytest.raises(ValueError):
         gi.route_input("pad", False, False, False, False)
+
+
+# -- review batch: pixel budget, total fingerprint, update never raises, fractional scroll -------------
+
+def test_hostile_zoomed_rotated_tinted_layers_stay_inside_the_pass_budget():
+    import time
+    sheet = _sheet((200, 100, 50, 255), (256, 256))
+    d = LayerDrawer(lambda name: sheet)
+    store = {i: {"image": "a.png", "zoom": 16, "rotation": 0.5, "colors": (1, 1, 1, 0.5), "x": 10, "y": 10}
+             for i in range(256)}
+    surf = pygame.Surface((1280, 720), pygame.SRCALPHA)
+    t0 = time.perf_counter()
+    d.draw(surf, [store])
+    took = time.perf_counter() - t0
+    assert took < 0.05, took
+    assert d.last_skipped > 0 and d.last_drawn + d.last_skipped == 256
+
+
+def test_non_finite_and_huge_transform_values_are_rejected_or_clamped():
+    sheet = _sheet((255, 255, 255, 255), (8, 8))
+    d = LayerDrawer(lambda name: sheet)
+    surf = pygame.Surface((64, 64), pygame.SRCALPHA)
+    nan, inf = float("nan"), float("inf")
+    d.draw(surf, [{0: {"image": "a.png", "zoom": nan, "x": 1, "y": 1},
+                   1: {"image": "a.png", "rotation": inf, "x": 1, "y": 1},
+                   2: {"image": "a.png", "zoom": 1e308, "x": 1, "y": 1}}])
+    assert d.last_drawn + d.last_skipped == 3
+
+
+def test_fingerprint_is_total_for_unhashable_record_values():
+    d = LayerDrawer(lambda name: None)
+    store = {0: {"text": ["x"]}, 1: {"image": {"a": 1}}, 2: {"poly": [[1], [2], [3]]},
+             3: {"poly": [{}, {}, {}], "colors": [[1]]}, 4: {"x": {"k": [1]}, "part": [[1]]}}
+    a = d.fingerprint([store])
+    assert a == d.fingerprint([store])
+    store[0]["text"] = ["y"]
+    assert d.fingerprint([store]) != a
+
+
+def test_overlay_update_never_raises_and_marks_dirty_once_logged():
+    class Boom(LayerDrawer):
+        def fingerprint(self, stores):
+            raise TypeError("unhashable")
+
+    clock = Clock()
+    ov = Overlay(32, 32, clock=clock)
+    d = Boom(lambda name: None)
+    logs = []
+    ov.on_error = logs.append
+    for _ in range(3):
+        clock.t += 1.0
+        frame = ov.update(True, drawer=d, stores=[{0: {"text": "x"}}])
+        assert frame.visible
+    assert ov.errors >= 3 and len(logs) == 1
+
+
+def test_fractional_scroll_accumulates_and_non_finite_is_ignored():
+    acc = gi.ScrollAccumulator()
+    got = [acc.event(0.0, 0.25, (1, 1)) for _ in range(3)]
+    assert got == [None, None, None]
+    ev = acc.event(0.0, 0.25, (1, 1))
+    assert ev is not None and ev.y == 1 and ev.x == 0
+    assert acc.event(float("nan"), float("inf"), (1, 1)) is None
+    neg = gi.ScrollAccumulator()
+    assert neg.event(-0.6, 0.0, (0, 0)) is None
+    assert neg.event(-0.6, 0.0, (0, 0)).x == -1
+    assert gi.scroll_event(float("nan"), float("nan"), (2, 2)) is None

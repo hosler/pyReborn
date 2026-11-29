@@ -350,3 +350,23 @@ def test_sky_colors_reject_non_finite_values():
     horizon, zenith, dist = sky_colors(sky)
     assert all(math.isfinite(c) and 0.0 <= c <= 1.0 for c in horizon + zenith)
     assert math.isfinite(dist) and dist > 0
+
+
+def test_frame_guard_call_returns_the_default_when_the_step_raises():
+    from pyreborn3d.app import FrameGuard
+    lines = []
+    guard = FrameGuard(lines.append)
+
+    def bad(_a):
+        raise RuntimeError("tick blew up")
+    assert guard.call("simulation", bad, ("x",), "previous") == "previous"
+    assert guard.call("simulation", bad, ("x",), "previous") == "previous"
+    assert guard.call("simulation", lambda a: a + "!", ("x",), "previous") == "x!"
+    assert len(lines) == 1 and "simulation" in lines[0]
+
+
+def test_app_loops_run_the_simulation_step_under_the_guard():
+    import inspect
+    from pyreborn3d import app
+    src = inspect.getsource(app)
+    assert "play.tick(dt, now)" not in src.replace('guard.call("simulation", play.tick, (dt, now)', "")

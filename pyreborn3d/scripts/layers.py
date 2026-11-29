@@ -26,6 +26,9 @@ TEXT_MAX = 256              # characters of one text layer
 COORD_LIMIT = 1.0e5         # pixels; farther than this is off-screen anyway
 ZOOM_MIN, ZOOM_MAX = 0.05, 16.0
 IMAGE_SIDE_MAX = 4096       # drawn pixels per side after zoom
+IMAGE_SIDE_SURFACE_FACTOR = 2   # ... and at most this many surface widths/heights per side
+MAX_PASS_PIXELS = 16_000_000    # pixels one draw pass may scale, recolour or rotate, over all layers
+FINGERPRINT_FIELD_CHARS = 128
 TEXT_SIZE_MIN, TEXT_SIZE_MAX = 8, 96
 TEXT_BASE_SIZE = 24         # px of a zoom-1 text layer (the C# client's fixed GUI-band size)
 SURFACE_CACHE_MAX = 128
@@ -67,6 +70,13 @@ def _num(value: Any, default: float = 0.0, limit: float = COORD_LIMIT) -> float:
     return max(-limit, min(limit, out))
 
 
+def _finite_value(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _channel(value: float) -> int:
     return max(0, min(255, int(round(value * 255.0))))
 
@@ -104,6 +114,8 @@ class LayerDrawer:
         self._text_cache: Dict[tuple, pygame.Surface] = {}
         self.last_drawn = 0
         self.last_skipped = 0
+        self.last_over_budget = 0
+        self._spent = 0
 
     # -- selection ---------------------------------------------------------------
 
@@ -131,16 +143,29 @@ class LayerDrawer:
                 out.append((t, idx, rec))
         return out
 
+    @staticmethod
+    def _stable(value: Any) -> str:
+        """A bounded, stable text of any record value (never raises, never hashes the value itself)."""
+        try:
+            if isinstance(value, (list, tuple)):
+                value = list(value[:MAX_POLY_VERTICES * 3])
+            elif isinstance(value, dict):
+                value = sorted(((str(k), v) for k, v in list(value.items())[:64]), key=lambda kv: kv[0])
+            return repr(value)[:FINGERPRINT_FIELD_CHARS * 8 if isinstance(value, list) else FINGERPRINT_FIELD_CHARS]
+        except Exception:
+            return "?"
+
     def fingerprint(self, stores: Iterable[Any]) -> int:
-        """A hash of what a draw would read, for change detection (bounded by the same caps)."""
+        """A hash of what a draw would read, for change detection (bounded by the same caps).
+
+        Total: a record value of any type, however nested, only ever contributes its bounded text.
+        """
         acc = []
+        stable = self._stable
+        keys = ("image", "text", "x", "y", "zoom", "vis", "rotation", "style", "font", "colors", "part",
+                "poly", "red", "green", "blue", "alpha")
         for t, idx, rec in self._ordered(stores):
-            acc.append((t, str(idx), rec.get("image"), rec.get("text"), rec.get("x"), rec.get("y"),
-                        rec.get("zoom"), rec.get("vis"), rec.get("rotation"), rec.get("style"),
-                        rec.get("font"), repr(rec.get("colors")), repr(rec.get("part")),
-                        tuple(rec["poly"][:MAX_POLY_VERTICES * 3]) if isinstance(rec.get("poly"), (list, tuple))
-                        else None,
-                        rec.get("red"), rec.get("green"), rec.get("blue"), rec.get("alpha")))
+            acc.append((t, str(idx)[:64]) + tuple(stable(rec.get(k)) for k in keys))
         return hash(tuple(acc))
 
     # -- drawing -----------------------------------------------------------------
@@ -149,6 +174,8 @@ class LayerDrawer:
         """Draw every layer of ``stores`` (an iterable of {index: record} dicts); return the count drawn."""
         self.last_drawn = 0
         self.last_skipped = 0
+        self.last_over_budget = 0
+        self._spent = 0
         for _t, _idx, rec in self._ordered(stores):
             try:
                 if rec.get("poly"):
@@ -185,27 +212,70 @@ class LayerDrawer:
                 if area.w <= 0 or area.h <= 0:
                     return False
                 sheet = sheet.subsurface(area)
-        zoom = max(ZOOM_MIN, min(ZOOM_MAX, _num(rec.get("zoom") or 1.0, 1.0, ZOOM_MAX)))
+        raw_zoom, rot = rec.get("zoom") or 1.0, rec.get("rotation")
+        if not _finite_value(raw_zoom) or (rot and not _finite_value(rot)):
+            return False
+        zoom = max(ZOOM_MIN, min(ZOOM_MAX, _num(raw_zoom, 1.0, ZOOM_MAX)))
         w = max(1, int(sheet.get_width() * zoom))
         h = max(1, int(sheet.get_height() * zoom))
-        if w > IMAGE_SIDE_MAX or h > IMAGE_SIDE_MAX:
+        sw_, sh_ = surf.get_size()
+        if (w > IMAGE_SIDE_MAX or h > IMAGE_SIDE_MAX or w > IMAGE_SIDE_SURFACE_FACTOR * sw_
+                or h > IMAGE_SIDE_SURFACE_FACTOR * sh_):
+            return False
+        colors = layer_colors(rec)
+        x, y = _num(rec.get("x")), _num(rec.get("y"))
+        if not rot:
+            return self._blit_clipped(surf, sheet, int(x), int(y), w, h, colors)
+        angle = _num(rot, 0.0, 1.0e3)
+        c, sn = abs(math.cos(angle)), abs(math.sin(angle))
+        cost = w * h + int((w * c + h * sn) * (w * sn + h * c))
+        if not self._afford(cost):
             return False
         out = sheet if (w, h) == sheet.get_size() else pygame.transform.scale(sheet, (w, h))
-        colors = layer_colors(rec)
-        if colors:
-            out = out.copy()          # never recolour the host's shared sheet
-            out.fill((_channel(colors[0]), _channel(colors[1]), _channel(colors[2]), 255),
-                     special_flags=pygame.BLEND_RGB_MULT)
-            if colors[3] < 1.0:
-                out.fill((255, 255, 255, _channel(colors[3])), special_flags=pygame.BLEND_RGBA_MULT)
-        x, y = _num(rec.get("x")), _num(rec.get("y"))
-        rot = rec.get("rotation")
-        if rot:
-            rotated = pygame.transform.rotate(out, math.degrees(_num(rot, 0.0, 1.0e3)))
-            x -= (rotated.get_width() - out.get_width()) / 2.0
-            y -= (rotated.get_height() - out.get_height()) / 2.0
-            out = rotated
-        surf.blit(out, (int(x), int(y)))
+        out = self._tint(out, colors)
+        rotated = pygame.transform.rotate(out, math.degrees(angle))
+        x -= (rotated.get_width() - out.get_width()) / 2.0
+        y -= (rotated.get_height() - out.get_height()) / 2.0
+        surf.blit(rotated, (int(x), int(y)))
+        return True
+
+    def _afford(self, cost: int) -> bool:
+        if self._spent + cost > MAX_PASS_PIXELS:
+            self.last_over_budget += 1
+            return False
+        self._spent += cost
+        return True
+
+    @staticmethod
+    def _tint(img: pygame.Surface, colors: Optional[Tuple[float, ...]]) -> pygame.Surface:
+        if not colors:
+            return img
+        img = img.copy()          # never recolour the host's shared sheet
+        img.fill((_channel(colors[0]), _channel(colors[1]), _channel(colors[2]), 255),
+                 special_flags=pygame.BLEND_RGB_MULT)
+        if colors[3] < 1.0:
+            img.fill((255, 255, 255, _channel(colors[3])), special_flags=pygame.BLEND_RGBA_MULT)
+        return img
+
+    def _blit_clipped(self, surf: pygame.Surface, sheet: pygame.Surface, x0: int, y0: int, w: int, h: int,
+                      colors: Optional[Tuple[float, ...]]) -> bool:
+        """Scale, tint and blit only the part of the (w x h) image that lands on the surface."""
+        vis = pygame.Rect(x0, y0, w, h).clip(surf.get_rect())
+        if vis.w <= 0 or vis.h <= 0:
+            return True                      # fully off-screen: valid, nothing to draw
+        if not self._afford(vis.w * vis.h):
+            return False
+        sw, sh = sheet.get_size()
+        if (w, h) == (sw, sh):
+            src = sheet.subsurface(pygame.Rect(vis.x - x0, vis.y - y0, vis.w, vis.h))
+            out = src
+        else:
+            left, top = (vis.x - x0) * sw // w, (vis.y - y0) * sh // h
+            right = min(sw, -(-(vis.right - x0) * sw // w))
+            bottom = min(sh, -(-(vis.bottom - y0) * sh // h))
+            src = sheet.subsurface(pygame.Rect(left, top, max(1, right - left), max(1, bottom - top)))
+            out = pygame.transform.scale(src, vis.size)
+        surf.blit(self._tint(out, colors), vis.topleft)
         return True
 
     def _draw_text(self, surf: pygame.Surface, rec: Record) -> bool:

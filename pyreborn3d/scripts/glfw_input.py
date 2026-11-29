@@ -12,6 +12,7 @@ held no character arrives, so :func:`key_event` emits the KEYDOWN itself.
 """
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional
 
 import pygame
@@ -120,9 +121,41 @@ def mouse_motion_event(pos, rel=(0, 0), buttons=(False, False, False)) -> "pygam
                               rel=(int(rel[0]), int(rel[1])), buttons=tuple(int(bool(b)) for b in buttons))
 
 
-def scroll_event(dx: float, dy: float, pos) -> "pygame.event.Event":
-    """MOUSEWHEEL: glfw's scroll offsets are signed like pygame's (up is positive y)."""
-    return pygame.event.Event(pygame.MOUSEWHEEL, x=int(dx), y=int(dy), pos=(int(pos[0]), int(pos[1])))
+def _finite(value) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return out if math.isfinite(out) else 0.0
+
+
+def scroll_event(dx: float, dy: float, pos) -> Optional["pygame.event.Event"]:
+    """MOUSEWHEEL: glfw's scroll offsets are signed like pygame's (up is positive y).
+
+    Whole steps only (a stateless call truncates); None when nothing whole is left or a value is
+    not finite. Use :class:`ScrollAccumulator` to keep a touchpad's fractional remainder.
+    """
+    return ScrollAccumulator().event(dx, dy, pos)
+
+
+class ScrollAccumulator:
+    """Per-axis fractional scroll: a touchpad sends 0.1-sized offsets that sum to whole wheel steps."""
+
+    LIMIT = 1.0e4
+
+    def __init__(self) -> None:
+        self._x = 0.0
+        self._y = 0.0
+
+    def event(self, dx: float, dy: float, pos) -> Optional["pygame.event.Event"]:
+        self._x = max(-self.LIMIT, min(self.LIMIT, self._x + _finite(dx)))
+        self._y = max(-self.LIMIT, min(self.LIMIT, self._y + _finite(dy)))
+        wx, wy = int(self._x), int(self._y)
+        if not wx and not wy:
+            return None
+        self._x -= wx
+        self._y -= wy
+        return pygame.event.Event(pygame.MOUSEWHEEL, x=wx, y=wy, pos=(int(pos[0]), int(pos[1])))
 
 
 def route_input(kind: str, chat_active: bool, gui_visible: bool, keyboard_captured: bool,

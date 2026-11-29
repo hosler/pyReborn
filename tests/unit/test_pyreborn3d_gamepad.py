@@ -225,3 +225,15 @@ def test_import_pulls_in_no_glfw():
             "print(bad)\nsys.exit(1 if bad else 0)\n")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_held_button_after_a_missing_state_is_not_a_new_press():
+    m = GamepadMapper()
+    assert m.map(state(triangle=1, options=1, create=1), 0.016).cycle_camera
+    m.map(None, 0.016)                                       # a transient missing reading
+    f = m.map(state(triangle=1, options=1, create=1), 0.016)
+    assert not (f.cycle_camera or f.toggle_hud or f.open_chat)
+    m.map(state(), 0.016)
+    assert m.map(state(triangle=1), 0.016).cycle_camera     # a real new press still fires
+    m.reset()
+    assert not m.map(state(triangle=1), 0.016).cycle_camera

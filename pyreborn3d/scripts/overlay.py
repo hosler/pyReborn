@@ -8,6 +8,7 @@ while anything is visible) and never more often than :data:`MAX_HZ`. A later sta
 """
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, List, Optional
@@ -50,6 +51,9 @@ class Overlay:
         self._was_visible = False
         self._layer_print: Optional[int] = None
         self.redraws = 0
+        self.errors = 0                                  # updates that failed and were absorbed
+        self.on_error: Optional[Callable[[str], None]] = None
+        self._error_logged = False
 
     # -- state ---------------------------------------------------------------------
 
@@ -81,6 +85,25 @@ class Overlay:
     def update(self, visible: bool, gui: Any = None, drawer: Optional[LayerDrawer] = None,
                stores: Optional[Iterable[Any]] = None, fonts: Any = None,
                sprite_mgr: Any = None) -> OverlayFrame:
+        """Advance one frame; never raises (see :meth:`_update`). A failure marks the overlay dirty, is
+        counted in ``errors`` and logged once."""
+        try:
+            return self._update(visible, gui, drawer, stores, fonts, sprite_mgr)
+        except Exception as exc:
+            self.errors += 1
+            self._dirty = True
+            try:
+                self._last_draw = self._clock()      # a failing redraw retries at MAX_HZ, not every frame
+            except Exception:
+                pass
+            if not self._error_logged:
+                self._error_logged = True
+                text = "overlay update failed: %s: %s" % (type(exc).__name__, str(exc)[:200])
+                (self.on_error or logging.getLogger(__name__).warning)(text)
+            return OverlayFrame(False, bool(visible))
+
+    def _update(self, visible: bool, gui: Any, drawer: Optional[LayerDrawer],
+                stores: Optional[Iterable[Any]], fonts: Any, sprite_mgr: Any) -> OverlayFrame:
         """Advance one frame.
 
         ``visible``: whether anything would be drawn (a visible GUI root or any layer). When it is

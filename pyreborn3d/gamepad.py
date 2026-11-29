@@ -156,11 +156,12 @@ class GamepadMapper:
     def __init__(self, invert_y: bool = False, dead_zone: float = DEAD_ZONE) -> None:
         self.invert_y = invert_y
         self.dead_zone = dead_zone
-        self._held = (0,) * N_BUTTONS
+        self._held: Optional[Tuple[int, ...]] = (0,) * N_BUTTONS
 
     def reset(self) -> None:
-        """Forget the held buttons (a new device, or the old one left)."""
-        self._held = (0,) * N_BUTTONS
+        """Forget the held buttons (a new device, or the old one left). The next state only seeds them, so a
+        button that is still down does not fire again as a new press."""
+        self._held = None
 
     def map(self, state: Optional[GamepadState], dt: float, free_camera: bool = False) -> PadFrame:
         frame = PadFrame()
@@ -183,13 +184,15 @@ class GamepadMapper:
         frame.d_yaw = math.radians(LOOK_YAW_DEG_PER_S) * rx * dt
         frame.d_pitch = math.radians(LOOK_PITCH_DEG_PER_S) * (ry if self.invert_y else -ry) * dt
         frame.jump = state.pressed(BTN_CROSS)
-        edge = lambda b: state.pressed(b) and not self._held[b]   # noqa: E731
+        now_held = tuple(1 if state.pressed(b) else 0 for b in range(N_BUTTONS))
+        held = now_held if self._held is None else self._held
+        edge = lambda b: state.pressed(b) and not held[b]   # noqa: E731
         frame.cycle_camera = edge(BTN_TRIANGLE)
         frame.cancel = edge(BTN_CIRCLE)
         frame.toggle_hud = edge(BTN_OPTIONS)
         frame.open_chat = edge(BTN_CREATE)
         frame.zoom = (ZOOM_STEP if edge(BTN_R1) else 0.0) - (ZOOM_STEP if edge(BTN_L1) else 0.0)
-        self._held = tuple(1 if state.pressed(b) else 0 for b in range(N_BUTTONS))
+        self._held = now_held
         return frame
 
 

@@ -6,6 +6,7 @@ chunks the world marked dirty, then draws sky, terrain, objects, labels and the 
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,7 +15,7 @@ import numpy as np
 
 from . import space
 from .. import figure
-from ..controls import sample_terrain
+from ..controls import HOLE, MISSING, OUTSIDE, sample_terrain
 from .gpu_assets import GpuAssets
 from .sky_box import SKY_FACES, build_sky_faces
 from ..content.assets import AssetStore
@@ -45,6 +46,8 @@ TEXT_CACHE_LIMIT = 256
 MAX_LABELS = 64
 MAX_OBJECTS = 1024
 MAX_DRAW_CALLS = 2048     # shape parts plus boxes per frame, nearest objects first
+FIGURES_FULL = 64         # nearest players drawn as the full figure; the rest are one slim box each
+OBJECT_TIME_BUDGET_S = 0.012   # wall time one frame's object pass may spend before it stops drawing more
 MAX_CHUNK_REBUILDS = 8
 LABEL_NAME_CHARS = 64
 MAX_VISIBLE_DISTANCE = 100000.0
@@ -72,6 +75,22 @@ void main() {
     vec3 rgb = v_color * u_tint * (u_ambient + (1.0 - u_ambient) * d);
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(rgb, u_fog_color, f), 1.0);
+}
+"""
+_FIG_VERT = """
+#version 330
+uniform mat4 u_vp;
+in vec3 in_pos; in vec3 in_normal; in vec3 in_color; in float in_role;
+in vec3 in_origin; in float in_angle; in vec3 in_tint;
+out vec3 v_normal; out vec3 v_color; out vec3 v_world;
+void main() {
+    float c = cos(in_angle), s = -sin(in_angle);
+    mat2 r = mat2(c, s, -s, c);
+    vec3 p = vec3(r * in_pos.xy, in_pos.z) + in_origin;
+    v_world = p;
+    v_normal = vec3(r * in_normal.xy, in_normal.z);
+    v_color = in_color * mix(vec3(1.0), in_tint, in_role);
+    gl_Position = u_vp * vec4(p, 1.0);
 }
 """
 _FLAT_VERT = """
@@ -261,6 +280,49 @@ class _Mesh:
             r.release()
 
 
+class _Instanced:
+    """One mesh drawn for many instances in one call: per instance (x, y, z, angle, r, g, b) as float32."""
+
+    ROW_FLOATS = 7
+
+    def __init__(self, ctx: moderngl.Context, prog: moderngl.Program, mesh: np.ndarray, indices: np.ndarray,
+                 capacity: int) -> None:
+        self.capacity = capacity
+        self.count = len(indices)
+        self.vbo = ctx.buffer(mesh.tobytes())
+        self.ibo = ctx.buffer(indices.tobytes())
+        self.inst = ctx.buffer(reserve=capacity * self.ROW_FLOATS * 4)
+        self.vao = ctx.vertex_array(prog, [(self.vbo, "3f 3f 3f 1f", "in_pos", "in_normal", "in_color", "in_role"),
+                                           (self.inst, "3f 1f 3f/i", "in_origin", "in_angle", "in_tint")],
+                                    self.ibo, index_element_size=2)
+
+    def draw(self, rows: List[Tuple[float, ...]]) -> None:
+        rows = rows[:self.capacity]
+        if not rows:
+            return
+        self.inst.write(np.asarray(rows, dtype=np.float32).tobytes())
+        self.vao.render(moderngl.TRIANGLES, instances=len(rows))
+
+    def release(self) -> None:
+        for r in (self.vao, self.inst, self.ibo, self.vbo):
+            r.release()
+
+
+def _parts_mesh(parts: Sequence[Any]) -> Tuple[np.ndarray, np.ndarray]:
+    """Vertices (pos, normal, colour, role: 1 takes the instance tint) and indices of boxes joined into one mesh."""
+    unit, uidx = box_mesh(1.0)
+    verts, idx = [], []
+    for part in parts:
+        base = len(verts)
+        own = part.role == "body"
+        colour = (1.0, 1.0, 1.0) if own else figure.ROLE_COLORS[part.role]
+        for v in unit:
+            verts.append([v[0] * part.size[0] + part.center[0], v[1] * part.size[1] + part.center[1],
+                          v[2] * part.size[2] + part.center[2], v[3], v[4], v[5], *colour, 1.0 if own else 0.0])
+        idx.extend(int(i) + base for i in uidx)
+    return np.array(verts, dtype=np.float32), np.array(idx, dtype=np.uint16)
+
+
 class Renderer:
     def __init__(self, ctx: moderngl.Context, assets: Optional[AssetStore] = None) -> None:
         self.ctx = ctx
@@ -272,6 +334,7 @@ class Renderer:
         self.terrain_prog = ctx.program(vertex_shader=_TERRAIN_VERT, fragment_shader=_TERRAIN_FRAG)
         self.skybox = ctx.program(vertex_shader=_SKYBOX_VERT, fragment_shader=_SKYBOX_FRAG)
         self.flat = ctx.program(vertex_shader=_FLAT_VERT, fragment_shader=_FLAT_FRAG)
+        self.fig = ctx.program(vertex_shader=_FIG_VERT, fragment_shader=_LIT_FRAG)
         self.gpu = GpuAssets(ctx, self.shape_prog, assets)
         self._sky_vaos = [ctx.vertex_array(self.skybox, [(ctx.buffer(data.tobytes()), "3f 2f 1f", "in_pos", "in_uv",
                                                           "in_fog")]) for data in build_sky_faces()]
@@ -289,7 +352,7 @@ class Renderer:
         disc = [i for k in range(SHADOW_SEGMENTS) for i in (0, 1 + k, 1 + (k + 1) % SHADOW_SEGMENTS)]
         self.disc = _Mesh(ctx, self.flat, np.array(ring, dtype=np.float32), np.array(disc, dtype=np.uint16),
                           layout=("3f", ("in_pos",)))
-        self._figures: Dict[float, List[figure.Part]] = {}
+        self._figures: Dict[float, Tuple[_Instanced, _Instanced]] = {}
         self.chunks: Dict[Tuple[int, int], _Mesh] = {}
         self.chunk_groups: Dict[Tuple[int, int], List[Tuple[int, int, _Mesh]]] = {}
         self._terrain_textures: frozenset = frozenset()
@@ -299,6 +362,7 @@ class Renderer:
         self._hud_key: Optional[Tuple[str, ...]] = None
         self._hud: Optional[Tuple[moderngl.Texture, int, int]] = None
         self._eye_xy = (0.0, 0.0)
+        self._vp_bytes = space.gl_bytes(np.identity(4))
         self._view = SceneView()
         self._panel: Dict[str, Tuple[Tuple[str, ...], Any]] = {}
         self.triangles = 0
@@ -412,6 +476,7 @@ class Renderer:
         _set(self.shape_prog, "u_tex", 0)
         _set(self.skybox, "u_tex", 0)
         _set(self.lit, "u_vp", space.gl_bytes(vp))
+        self._vp_bytes = space.gl_bytes(vp)
         ident = np.identity(4)
         _set(self.lit, "u_model", space.gl_bytes(ident))
         _set(self.lit, "u_normal", space.gl_bytes(np.identity(3).reshape(3, 3)))
@@ -523,6 +588,9 @@ class Renderer:
         radius = SHADOW_RADIUS * unit
         for obj in players[:MAX_LABELS]:
             x, y, z = self._pose(obj)[0]
+            centre = sample_terrain(world.terrain, x, y)
+            if centre.status in (HOLE, OUTSIDE, MISSING):
+                continue                  # no ground under the feet: a disc here would follow a fall
             heights = [sample_terrain(world.terrain, x + dx, y + dy).height
                        for dx, dy in ((0.0, 0.0), (radius, 0.0), (-radius, 0.0), (0.0, radius), (0.0, -radius))]
             heights = [h for h in heights if h is not None]
@@ -536,31 +604,53 @@ class Renderer:
         ctx.enable(moderngl.CULL_FACE)
         ctx.disable(moderngl.BLEND)
 
-    def _draw_figure(self, obj: Any, pos: Tuple[float, float, float], angle: float, color: Tuple[float, float, float]) -> None:
-        """The stand-in person: boxes (legs, torso, arms, head, nose, chest plate), the front toward the heading."""
-        unit = self._view.box_unit
-        parts = self._figures.get(unit)
-        if parts is None:
-            parts = self._figures[unit] = figure.figure_parts(unit)
+    def _figure_meshes(self, unit: float) -> Tuple[_Instanced, _Instanced]:
+        """(full figure, slim stand-in) instanced meshes for a character ``unit`` tall, built once per unit."""
+        pair = self._figures.get(unit)
+        if pair is None:
+            full_v, full_i = _parts_mesh(figure.figure_parts(unit))
+            far = [figure.Part((0.0, 0.0, 0.5 * unit), (0.45 * unit, 0.3 * unit, unit), "body")]
+            far_v, far_i = _parts_mesh(far)
+            pair = self._figures[unit] = (_Instanced(self.ctx, self.fig, full_v, full_i, FIGURES_FULL),
+                                          _Instanced(self.ctx, self.fig, far_v, far_i, MAX_OBJECTS))
             if len(self._figures) > 8:
-                self._figures.pop(next(iter(self._figures)))
-        rot = space.axis_angle_matrix((0.0, 0.0, 1.0), angle)
-        for part in parts:
-            c = rot @ np.asarray(part.center) + np.asarray(pos)
-            scale = tuple(v / BOX_EXTENT for v in part.size)
-            _set(self.lit, "u_model", space.gl_bytes(space.model_matrix(c, (0.0, 0.0, 1.0), angle, scale)))
-            _set(self.lit, "u_normal", space.gl_bytes(space.normal_matrix((0.0, 0.0, 1.0), angle, scale)))
-            _set(self.lit, "u_tint", color if part.role == "body" else figure.ROLE_COLORS[part.role])
-            self.box.vao.render(moderngl.TRIANGLES)
-            self.draw_calls += 1
+                for old in self._figures.pop(next(iter(self._figures))):
+                    old.release()
+        return pair
+
+    def _draw_figures(self, rows: List[Tuple[float, ...]]) -> None:
+        """Draw the collected player rows: the nearest FIGURES_FULL as full figures, the rest as stand-ins, in
+        two instanced calls (rows are nearest first)."""
+        full, far = self._figure_meshes(self._view.box_unit)
+        self.ctx.disable(moderngl.BLEND)
+        _set(self.fig, "u_vp", self._vp_bytes)
+        for name in ("u_light", "u_ambient", "u_cam", "u_fog_color", "u_fog_range"):
+            if name in self.lit:
+                _set(self.fig, name, self.lit[name].value)
+        _set(self.fig, "u_tint", (1.0, 1.0, 1.0))
+        full.draw(rows[:FIGURES_FULL])
+        far.draw(rows[FIGURES_FULL:])
+        self.draw_calls += (1 if rows else 0) + (1 if len(rows) > FIGURES_FULL else 0)
 
     def _draw_objects(self, world: Any, objects: List[Any]) -> None:
         self.objects_drawn = 0
         self.shapes_drawn = 0
         self.draw_calls = 0
         lit = 1.0 if world.sun is not None else 0.0
+        started = time.perf_counter()
+        rows: List[Tuple[float, ...]] = []
+        figures_ok = self._view.box_unit > 0 and MAX_DRAW_CALLS >= 2
         for obj in objects:
+            if time.perf_counter() - started > OBJECT_TIME_BUDGET_S or self.draw_calls >= MAX_DRAW_CALLS:
+                break                 # the nearest objects are first: the rest wait for a cheaper frame
             pos, angle = self._pose(obj)
+            own = obj.index == world.control_index
+            if figures_ok and self._is_player(obj) and not any(obj.scale) and not obj.shape:
+                if not (all(math.isfinite(v) for v in pos) and math.isfinite(angle)):
+                    continue
+                rows.append((*pos, angle, *(OWN_COLOR if own else shape_color(obj.shape or obj.name))))
+                self.objects_drawn += 1
+                continue
             model = space.model_matrix(pos, obj.axis, angle, obj.scale)
             normal = space.normal_matrix(obj.axis, angle, obj.scale)
             if not (np.isfinite(model).all() and np.isfinite(normal).all()):
@@ -572,12 +662,13 @@ class Renderer:
                 self.shapes_drawn += 1
                 self.objects_drawn += 1
                 continue
-            own = obj.index == world.control_index
             color = OWN_COLOR if own else shape_color(obj.shape or obj.name)
-            if (self._is_player(obj) and self._view.box_unit > 0 and not any(obj.scale)
-                    and self.draw_calls + len(figure.ROLE_COLORS) + 5 <= MAX_DRAW_CALLS):
-                self._draw_figure(obj, pos, angle, color)
+            if (self._is_player(obj) and figures_ok and not any(obj.scale)
+                    and self.draw_calls + 2 <= MAX_DRAW_CALLS):
+                rows.append((*pos, angle, *color))       # a shape that is not ready or too big: the stand-in
                 self.objects_drawn += 1
+                continue
+            if self.draw_calls + 1 > MAX_DRAW_CALLS:
                 continue
             bscale, lift, _half = self._box_geometry(obj)
             model = space.model_matrix((pos[0], pos[1], pos[2] + lift), obj.axis, angle, bscale)
@@ -588,6 +679,8 @@ class Renderer:
             self.box.vao.render(moderngl.TRIANGLES)
             self.draw_calls += 1
             self.objects_drawn += 1
+        if rows:
+            self._draw_figures(rows)
 
     def _draw_shape(self, shape: Any, model: np.ndarray, normal: np.ndarray, lit: float) -> None:
         prog = self.shape_prog
@@ -710,6 +803,10 @@ class Renderer:
             mesh.release()
         self.chunks.clear()
         self.chunk_groups.clear()
+        for pair in self._figures.values():
+            for inst in pair:
+                inst.release()
+        self._figures.clear()
         for tex, _w, _h in self._text.values():
             tex.release()
         self._text.clear()
