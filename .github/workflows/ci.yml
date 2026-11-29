@@ -42,7 +42,7 @@ jobs:
       - run: pip install -e ./deps/reborn-protocol -e ./deps/pygserver -e ".[dev]"
       # syntax errors, undefined names and bad comparisons only: the cheap
       # rules that catch a crash no offline test happens to reach
-      - run: flake8 --select=E9,F63,F7,F82 pyreborn game_tester
+      - run: flake8 --select=E9,F63,F7,F82 pyreborn pyreborn3d game_tester
       # unit + integration; the pygserver fixture self-starts from
       # PYGSERVER_DIR (conftest falls back to the sibling ../pygserver, which
       # doesn't exist in the Actions workspace layout)

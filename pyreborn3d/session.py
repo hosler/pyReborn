@@ -1,0 +1,268 @@
+"""One 3D session: the TCP login through pyReborn's Client plus the UDP link.
+
+Two modes:
+
+* UDP-only (``udp_only=True``): links straight to ``host:port``. For a server
+  with no TCP side, such as the loopback test server.
+* Full: TCP login to ``host:port`` as a 5.12 client, then the UDP link on
+  ``port + 1`` with the account name as the first connect argument. The
+  server may hold its connect accept until the TCP login is done, so the link
+  starts after the login.
+
+The session answers only what the server asks: the link library answers the
+mission-start commands itself; the TCP side answers nothing beyond the login
+and the file requests this session queues for assets the world names. Those
+requests are queued and sent a few at a time; nothing here blocks.
+"""
+from __future__ import annotations
+
+import time
+from collections import deque
+from typing import Any, Callable, Deque, Dict, List, Optional, Set
+
+from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated, Link3D,
+                                    LinkState, LoginStep, Rejected, TextChannelMessage)
+from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
+
+from .sanitize import clean_text, parse_materials, usable_asset_name
+from .transport import UdpTransport
+from .world import Vec3, World
+
+#: The 3D server's TCP side is the normal game protocol, logged in as this build.
+CLIENT_VERSION = "5.12"
+#: Asset requests on the wire at once, and names remembered in total.
+MAX_ASSETS_IN_FLIGHT = 4
+MAX_ASSET_NAMES = 512
+PACKET_SERVERLIST_CONNECTED = 190
+
+
+_usable_asset_name = usable_asset_name
+
+
+class Session3D:
+    def __init__(self, host: str, port: int, *, udp_only: bool = False, account: str = "guest",
+                 password: str = "", nickname: str = "", version: str = CLIENT_VERSION,
+                 clock: Callable[[], float] = time.monotonic, client_factory: Optional[Callable[..., Any]] = None,
+                 on_log: Optional[Callable[[str], None]] = None, login_timeout: float = 15.0) -> None:
+        self.host = host
+        self.port = port
+        self.udp_only = udp_only
+        self.account = account
+        self.password = password
+        self.nickname = nickname
+        self.version = version
+        self.clock = clock
+        self.login_timeout = login_timeout
+        self._client_factory = client_factory
+        self._on_log = on_log
+        self.log: List[str] = []
+        self.world = World()
+        self.client: Any = None
+        self.link: Optional[Link3D] = None
+        self.transport: Optional[UdpTransport] = None
+        self.tcp_logged_in = False
+        self.tcp_lost = False
+        self.control_seen = False
+        self.serverlist_connected = False      # packet 190 arrived
+        self.failure = ""
+        self._camera_noted = -2
+        self.camera_seen = False               # the server selected a Camera ghost
+        self.event_counts: Dict[str, int] = {}  # link events applied, by type name
+        # Assets the world names, in the order seen; requested a few at a time.
+        self.assets_wanted: List[str] = []
+        self.assets_requested: List[str] = []
+        self._asset_seen: Set[str] = set()
+        self._asset_queue: Deque[str] = deque()
+        self._asset_inflight: Set[str] = set()
+
+    # -- lifecycle ------------------------------------------------------------
+
+    @property
+    def udp_port(self) -> int:
+        return self.port if self.udp_only else self.port + 1
+
+    def note(self, text: str) -> None:
+        self.log.append(text)
+        if self._on_log:
+            self._on_log(text)
+
+    def open(self) -> bool:
+        """Log in (full mode) and start the UDP link. False, with ``failure`` set, when the login fails."""
+        try:
+            if not self.udp_only and not self._tcp_login():
+                self.close()
+                return False
+            self.link = Link3D(self.account, nickname=self.nickname, password=self.password)
+            self.transport = UdpTransport(self.link, self.host, self.udp_port, clock=self.clock)
+            self.transport.start()
+        except Exception as exc:  # resolution, socket or login errors: release everything, say why
+            self.failure = "udp link to %s:%d failed: %s" % (self.host, self.udp_port, clean_text(exc, 200))
+            self.note(self.failure)
+            self.close()
+            return False
+        self.note("udp link to %s:%d started" % (self.transport.server[0], self.udp_port))
+        return True
+
+    def _tcp_login(self) -> bool:
+        factory = self._client_factory
+        if factory is None:
+            from pyreborn.client import Client
+            factory = Client
+        self.client = factory(self.host, self.port, version=self.version)
+        self.note("tcp connect %s:%d as %s" % (self.host, self.port, self.version))
+        if not self.client.connect():
+            self.failure = "tcp connect failed"
+            self.note(self.failure)
+            return False
+        self.note("tcp connected; login as %s" % self.account)
+        self.client.add_packet_listener(PACKET_SERVERLIST_CONNECTED, self._on_serverlist_connected)
+        if not self.client.login(self.account, self.password, timeout=self.login_timeout):
+            self.failure = "tcp login failed: %s" % (getattr(self.client, "disconnect_reason", "") or "no answer")
+            self.note(self.failure)
+            return False
+        self.tcp_logged_in = True
+        self.note("tcp login accepted")
+        return True
+
+    def _on_serverlist_connected(self, data: bytes) -> None:
+        self.serverlist_connected = True
+        self.note("tcp packet 190 (serverlist connected), %d bytes" % len(data))
+
+    def close(self) -> None:
+        """Release the UDP socket and the TCP client. Safe to call twice."""
+        if self.transport is not None:
+            try:
+                self.transport.close()
+            except Exception:
+                pass
+        if self.client is not None:
+            try:
+                self.client.disconnect()
+            except Exception:  # a dropped socket on the way out is not worth raising
+                pass
+
+    # -- the loop -------------------------------------------------------------
+
+    @property
+    def link_state(self) -> Optional[LinkState]:
+        return None if self.link is None else self.link.state
+
+    @property
+    def finished(self) -> bool:
+        return self.link is not None and self.link.state is LinkState.CLOSED
+
+    @property
+    def closed_reason(self) -> str:
+        """Why the link ended (sanitised), "" while it is up."""
+        return (self.world.closed_reason or self.failure) if self.finished else ""
+
+    def step(self, now: Optional[float] = None) -> List[Any]:
+        """Pump TCP and UDP once, apply link events to the world; returns the events."""
+        if self.transport is None or self.link is None:
+            return []
+        if self.client is not None and self.tcp_logged_in and not self.tcp_lost:
+            self.client.update(0.0)
+            if not self.client.connected:
+                self.tcp_lost = True
+                self.note("tcp connection lost: %s" % (getattr(self.client, "disconnect_reason", "") or "closed"))
+        self.transport.step(now)
+        events = self.link.drain_events()
+        for ev in events:
+            kind = type(ev).__name__
+            self.event_counts[kind] = self.event_counts.get(kind, 0) + 1
+            self.world.apply(ev)
+            self._note_event(ev)
+        self._pump_assets()
+        return events
+
+    def run(self, seconds: float, *, until: Optional[Callable[["Session3D"], bool]] = None,
+            interval: float = 0.005) -> None:
+        """Step until ``seconds`` pass on the injected clock, the link closes, or ``until`` is true."""
+        end = self.clock() + seconds
+        while self.clock() < end and not self.finished:
+            self.step()
+            if until is not None and until(self):
+                return
+            time.sleep(interval)
+
+    def _note_event(self, ev: Any) -> None:
+        if isinstance(ev, ControlObject):
+            self.control_seen = True
+            self.note("control object: ghost %d (%s)" % (ev.index, clean_text(ev.class_name, 64)))
+        elif isinstance(ev, Rejected):
+            self.failure = "link rejected: %s" % clean_text(ev.reason, 200)
+            self.note(self.failure)
+        elif isinstance(ev, Disconnected):
+            self.note("link closed: %s" % clean_text(ev.reason, 200))
+        elif isinstance(ev, CameraSelected):
+            if ev.index != self._camera_noted:
+                self._camera_noted = ev.index
+                self.note("camera selected: ghost %d" % ev.index)
+            self.camera_seen = True
+        elif isinstance(ev, LoginStep):
+            self.note("login step %d" % ev.step)
+        elif isinstance(ev, Connected):
+            self.note("link connected (protocol %d, %d object classes)" % (ev.protocol, len(ev.object_classes)))
+        if isinstance(ev, (GhostCreated, GhostUpdated)):
+            self._note_state_assets(ev.state)
+        elif isinstance(ev, TextChannelMessage) and ev.message.s2 == "setmaterials":
+            for name in parse_materials(ev.message):
+                if len(self._asset_seen) >= MAX_ASSET_NAMES:
+                    break
+                self._want_asset(name)
+
+    # -- moving ---------------------------------------------------------------
+
+    def move_to(self, position: Vec3) -> None:
+        """Move the client's own control object; sent in the link's next data packet."""
+        if self.link is not None:
+            self.link.set_position(position)
+        self.world.set_own_position(position)
+
+    # -- assets ---------------------------------------------------------------
+
+    def _note_state_assets(self, state: Any) -> None:
+        obj = state.object if isinstance(state, CameraState) else state
+        if isinstance(obj, GameObjectState):
+            self._want_asset(obj.shape)
+            self._want_asset(obj.skin)
+        elif isinstance(state, SkyState):
+            for name in state.textures.split(","):
+                self._want_asset(name)
+            for cloud in state.clouds:
+                self._want_asset(cloud.texture)
+        elif isinstance(state, WaterBlockState):
+            for name in state.textures + state.submerge_textures:
+                self._want_asset(name)
+
+    def _want_asset(self, name: str) -> None:
+        name = name.strip()
+        if (not _usable_asset_name(name) or name in self._asset_seen
+                or len(self._asset_seen) >= MAX_ASSET_NAMES):
+            return
+        self._asset_seen.add(name)
+        self.assets_wanted.append(name)
+        if self.client is not None:
+            self._asset_queue.append(name)
+
+    def _pump_assets(self) -> None:
+        if self.client is None or not self.tcp_logged_in or self.tcp_lost:
+            return
+        self._asset_inflight = {n for n in self._asset_inflight if self.client.is_file_pending(n)}
+        while self._asset_queue and len(self._asset_inflight) < MAX_ASSETS_IN_FLIGHT:
+            name = self._asset_queue.popleft()
+            if self.client.has_file(name):
+                continue
+            if self.client.request_file(name):
+                self.assets_requested.append(name)
+                self._asset_inflight.add(name)
+
+    def stats(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"assets_wanted": len(self.assets_wanted),
+                               "assets_requested": len(self.assets_requested)}
+        if self.link is not None:
+            out["link"] = dict(vars(self.link.stats))
+        if self.transport is not None:
+            out.update(udp_sent=self.transport.sent, udp_received=self.transport.received,
+                       udp_foreign=self.transport.foreign)
+        return out

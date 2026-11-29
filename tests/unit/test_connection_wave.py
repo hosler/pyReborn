@@ -112,15 +112,19 @@ def test_rc_and_nc_connections_keep_partial_iteration_on():
 
 
 def test_compressed_five_byte_frame_leaves_the_tail_clear_on_5_12():
-    from pyreborn.protocol import Protocol as P
+    from pyreborn.protocol import _gen5_codec
     from reborn_protocol.encryption import CompressionType
     body = bytes([1, 2, 3, 4, 5])
-    for key, clear in (("5.12", True), ("6.037", False)):
-        codec = P("h", 1, key).codec.out_codec
-        codec.limit_from_type(CompressionType.ZLIB)
-        out = codec.encrypt(body)
-        assert out[:4] != body[:4]
-        assert (out[4:] == body[4:]) is clear
+    # Fixed cipher keys: Protocol() draws a random key, and for 1 key in 128
+    # (108 on 6.037) the fifth keystream byte is 0, which leaves the tail
+    # byte equal to the plaintext even when it is enciphered.
+    for cipher_key in (1, 2, 77):
+        for key, clear in (("5.12", True), ("6.037", False)):
+            codec = _gen5_codec(cipher_key, VERSIONS[key]).out_codec
+            codec.limit_from_type(CompressionType.ZLIB)
+            out = codec.encrypt(body)
+            assert out[:4] != body[:4]
+            assert (out[4:] == body[4:]) is clear
 
 
 def test_flags_by_build():

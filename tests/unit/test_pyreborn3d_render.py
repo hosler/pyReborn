@@ -1,0 +1,237 @@
+"""Tests for the 3D client's drawing side: conventions, camera maths, terrain meshes, a GL smoke.
+
+Mesh and camera tests need numpy; the GL smoke needs moderngl, pygame and an EGL context. Each
+skips when its piece is absent, so CI without those wheels stays green.
+"""
+import math
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from pyreborn3d import World  # noqa: E402
+from pyreborn3d.render import space  # noqa: E402
+from pyreborn3d.render.shapes import box_mesh, shape_color  # noqa: E402
+from pyreborn3d.render.terrain_mesh import (CHUNK, VERTS, build_chunk_mesh, height_window,  # noqa: E402
+                                            with_neighbours)
+from reborn_protocol.link3d.terrain import TerrainChunk  # noqa: E402
+
+
+# -- conventions and camera maths ---------------------------------------------------------------
+
+def test_yaw_zero_looks_north_and_positive_yaw_turns_east():
+    assert np.allclose(space.forward_vector(0.0, 0.0), (0, 1, 0))
+    assert np.allclose(space.forward_vector(math.pi / 2, 0.0), (1, 0, 0), atol=1e-12)
+    assert np.allclose(space.forward_vector(0.0, math.pi / 2), (0, 0, 1), atol=1e-12)
+    assert np.allclose(space.right_vector(0.0), (1, 0, 0))
+
+
+def test_look_at_puts_the_target_ahead_and_east_to_the_right():
+    view = space.look_at((0, 0, 0), (0, 10, 0))
+    ahead = view @ np.array([0, 10, 0, 1.0])
+    assert np.allclose(ahead[:3], (0, 0, -10))          # GL looks down -z
+    east = view @ np.array([5, 10, 0, 1.0])
+    assert east[0] > 0                                  # east is screen-right when facing north
+    up = view @ np.array([0, 10, 5, 1.0])
+    assert up[1] > 0                                    # world up is screen-up
+
+
+def test_perspective_centre_and_edges():
+    cam = space.Camera(position=(0, 0, 0), yaw=0.0, pitch=0.0, fov_degrees=90.0)
+    vp = cam.view_projection(16 / 9)
+    centre = vp @ np.array([0, 10, 0, 1.0])
+    assert abs(centre[0] / centre[3]) < 1e-9 and abs(centre[1] / centre[3]) < 1e-9
+    edge = vp @ np.array([10, 10, 0, 1.0])              # 45 degrees right: the horizontal FOV edge
+    assert edge[0] / edge[3] == pytest.approx(1.0)
+
+
+def test_vertical_fov_follows_aspect_and_defaults():
+    assert space.vertical_fov(90.0, 1.0) == pytest.approx(math.pi / 2)
+    assert space.vertical_fov(90.0, 2.0) < space.vertical_fov(90.0, 1.0)
+    assert space.Camera().horizontal_fov == space.DEFAULT_FOV_DEGREES
+    assert space.Camera(fov_degrees=60.0).horizontal_fov == 60.0
+
+
+def test_positive_angle_about_z_turns_clockwise_seen_from_above():
+    rot = space.axis_angle_matrix((0, 0, 1), math.pi / 2)
+    assert np.allclose(rot @ np.array([1.0, 0, 0]), (0, -1, 0), atol=1e-12)
+    assert np.allclose(space.axis_angle_matrix((0, 0, 0), 1.0), np.identity(3))
+
+
+def test_model_matrix_treats_zero_scale_as_unit():
+    m = space.model_matrix((1, 2, 3), (0, 0, 1), 0.0, (0, 0, 0))
+    assert np.allclose(m @ np.array([1.0, 1, 1, 1]), (2, 3, 4, 1))
+    m2 = space.model_matrix((0, 0, 0), (0, 0, 1), 0.0, (2, 3, 4))
+    assert np.allclose(m2 @ np.array([1.0, 1, 1, 1]), (2, 3, 4, 1))
+
+
+def test_follow_camera_orbits_behind_the_target_and_free_camera_moves():
+    cam = space.Camera(mode=space.MODE_FOLLOW, target=(0, 0, 10), yaw=0.0, pitch=0.0, distance=12.0)
+    assert np.allclose(cam.eye, (0, -12, 10))
+    free = space.Camera(position=(0, 0, 0), yaw=math.pi / 2)
+    free.move_free(5.0, 2.0, 1.0)
+    assert np.allclose(free.position, (5, -2, 1), atol=1e-9)
+    free.look(0.0, 10.0)
+    assert free.pitch == pytest.approx(space.PITCH_LIMIT)
+
+
+def test_camera_spec_parses_degrees_and_rejects_short_input():
+    pos, yaw, pitch = space.parse_camera_spec("1,2,3,90,-30")
+    assert pos == (1, 2, 3) and yaw == pytest.approx(math.pi / 2) and pitch == pytest.approx(-math.pi / 6)
+    with pytest.raises(ValueError):
+        space.parse_camera_spec("1,2,3")
+
+
+def test_project_point_rejects_points_behind_the_camera():
+    vp = space.Camera(position=(0, 0, 0)).view_projection(1.0)
+    assert space.project_point(vp, (0, 10, 0)) is not None
+    assert space.project_point(vp, (0, -10, 0)) is None
+
+
+# -- shapes -------------------------------------------------------------------------------------
+
+def test_box_faces_wind_counter_clockwise_seen_from_outside():
+    verts, idx = box_mesh()
+    for tri in idx.reshape(-1, 3):
+        p = verts[tri, :3].astype(float)
+        n = verts[tri[0], 3:6].astype(float)
+        assert np.dot(np.cross(p[1] - p[0], p[2] - p[0]), n) > 0
+    assert verts[:, :3].max() == 1.0 and verts[:, :3].min() == -1.0
+
+
+def test_shape_color_is_stable_and_differs_by_name():
+    assert shape_color("tree.3ds") == shape_color("tree.3ds")
+    assert shape_color("tree.3ds") != shape_color("house.3ds")
+    assert all(0.0 <= c <= 1.0 for c in shape_color("x"))
+
+
+# -- terrain meshes -----------------------------------------------------------------------------
+
+def make_chunk(fn=lambda x, y: 0, holes=()):
+    c = TerrainChunk()
+    c.heights = [int(fn(i % 16, i // 16)) for i in range(256)]
+    for x, y in holes:
+        c.holes[y * 16 + x] = 1
+    return c
+
+
+def terrain_with(chunks, square_size=8):
+    t = World().terrain
+    t.square_size = square_size
+    for key, chunk in chunks.items():
+        t.set_chunk(key[0], key[1], chunk)
+    return t
+
+
+def test_flat_chunk_has_up_normals_and_two_triangles_per_square():
+    t = terrain_with({(0, 0): make_chunk(lambda x, y: 80)})        # 80 wire units = 10 world units
+    mesh = build_chunk_mesh(t, 0, 0)
+    assert mesh.vertices.shape == (VERTS * VERTS, 9) and mesh.triangle_count == CHUNK * CHUNK * 2
+    assert np.allclose(mesh.vertices[:, 2], 10.0)
+    assert np.allclose(mesh.vertices[:, 3:6], (0, 0, 1))
+
+
+def test_positions_start_at_the_centred_origin_and_step_by_square_size():
+    t = terrain_with({(0, 0): make_chunk(), (1, 0): make_chunk()}, square_size=8)
+    v0 = build_chunk_mesh(t, 0, 0).vertices
+    v1 = build_chunk_mesh(t, 1, 0).vertices
+    assert (v0[0, 0], v0[0, 1]) == (-1024.0, -1024.0)
+    assert v0[1, 0] - v0[0, 0] == 8.0 and v0[VERTS, 1] - v0[0, 1] == 8.0
+    assert v1[0, 0] == -1024.0 + 16 * 8
+
+
+def test_every_triangle_faces_up():
+    t = terrain_with({(0, 0): make_chunk(lambda x, y: x * 3 + y * 2)})
+    mesh = build_chunk_mesh(t, 0, 0)
+    pos = mesh.vertices[:, :3].astype(float)
+    for tri in mesh.indices.reshape(-1, 3):
+        a, b, c = pos[tri]
+        assert np.cross(b - a, c - a)[2] > 0
+
+
+def test_slope_tilts_the_normal_away_from_the_rise():
+    t = terrain_with({(0, 0): make_chunk(lambda x, y: x * 16)})    # rises 2 units per square toward +x
+    n = build_chunk_mesh(t, 0, 0).vertices[8 * VERTS + 8, 3:6]
+    assert n[0] < -0.1 and abs(n[1]) < 1e-6 and n[2] > 0
+
+
+def test_hole_squares_get_no_triangles():
+    t = terrain_with({(0, 0): make_chunk(holes=[(3, 4), (5, 5)])})
+    mesh = build_chunk_mesh(t, 0, 0)
+    assert mesh.triangle_count == (CHUNK * CHUNK - 2) * 2
+    first_hole = (4 * VERTS + 3)
+    assert first_hole not in set(mesh.indices.reshape(-1, 6)[:, 0].tolist())
+
+
+def test_chunk_edge_reads_the_neighbour_and_replicates_when_it_is_missing():
+    t = terrain_with({(0, 0): make_chunk(lambda x, y: 8), (1, 0): make_chunk(lambda x, y: 160)})
+    right_col = build_chunk_mesh(t, 0, 0).vertices.reshape(VERTS, VERTS, 9)[:CHUNK, 16, 2]
+    assert np.allclose(right_col, 20.0)                # the neighbour's first column
+    alone = terrain_with({(0, 0): make_chunk(lambda x, y: 8)})
+    assert np.allclose(build_chunk_mesh(alone, 0, 0).vertices.reshape(VERTS, VERTS, 9)[:, 16, 2], 1.0)
+    assert height_window(alone.chunks, 0, 0).shape == (VERTS + 2, VERTS + 2)
+
+
+def test_neighbour_rebuild_set_includes_existing_low_side_chunks_only():
+    existing = {(0, 0), (1, 0), (0, 1), (1, 1)}
+    assert with_neighbours([(1, 1)], existing) == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert with_neighbours([(0, 0)], existing) == [(0, 0)]
+
+
+def test_unknown_square_size_and_missing_chunk_are_refused():
+    t = terrain_with({(0, 0): make_chunk()}, square_size=0)
+    with pytest.raises(ValueError):
+        build_chunk_mesh(t, 0, 0)
+    t.square_size = 8
+    with pytest.raises(KeyError):
+        build_chunk_mesh(t, 3, 3)
+
+
+# -- GL smoke -----------------------------------------------------------------------------------
+
+def _egl_context():
+    moderngl = pytest.importorskip("moderngl")
+    pytest.importorskip("pygame")
+    try:
+        return moderngl.create_standalone_context(backend="egl", require=330)
+    except Exception as exc:  # no EGL device in this environment
+        pytest.skip("no EGL context: %s" % exc)
+
+
+def test_offscreen_render_draws_terrain_object_and_label():
+    from reborn_protocol.link3d.objects import SkyState
+    from pyreborn3d.render.renderer import OffscreenTarget, Renderer, sky_colors
+    from pyreborn3d.world import WorldObject
+
+    ctx = _egl_context()
+    world = World()
+    world.terrain.square_size = 8
+    for cy in range(2):
+        for cx in range(2):
+            world.terrain.set_chunk(cx, cy, make_chunk(lambda x, y: 224))
+    sky = SkyState()
+    sky.fog_color, sky.visible_distance = (0.9, 0.2, 0.2), 1000.0
+    world.sky = sky
+    obj = WorldObject(1, "GameObject", name="Box", nickname="Boxy", position=(-1000.0, -1000.0, 32.0))
+    world.objects[1] = obj
+    world.control_index = 1
+    world.field_of_view = 90
+    cam = space.Camera(position=(-1000.0, -1030.0, 36.0), yaw=0.0, pitch=-0.2)
+    size = (320, 200)
+    renderer = Renderer(ctx)
+    target = OffscreenTarget(ctx, size)
+    assert renderer.update_terrain(world.terrain) == 4
+    assert renderer.update_terrain(world.terrain) == 0      # nothing dirty any more
+    renderer.render(world, cam, size, target.draw_target, ["hud line"])
+    px = np.frombuffer(target.read_rgb(), dtype=np.uint8).reshape(size[1], size[0], 3)[::-1]
+    horizon, zenith, _ = sky_colors(sky)
+    assert renderer.triangles == 4 * 16 * 16 * 2 and renderer.objects_drawn == 1 and renderer.labels_drawn == 1
+    top = px[2, 310].astype(int)                                    # sky: a blend of horizon and zenith
+    for c in range(3):
+        lo, hi = sorted((horizon[c], zenith[c]))
+        assert lo * 255 - 3 <= top[c] <= hi * 255 + 3
+    ground = px[190, 160].astype(int)                               # near the bottom: lit terrain, not fog
+    assert ground[1] > ground[0] and ground[1] > ground[2]          # green ground
+    box = px[80:130, 130:190].astype(int)                           # the own object's orange box
+    assert ((box[..., 0] > 150) & (box[..., 2] < 80)).any()
+    renderer.release()

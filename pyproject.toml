@@ -48,6 +48,14 @@ dev = [
     "hypothesis>=6.0",
     "pytest-asyncio>=0.21",
 ]
+# The desktop 3D client (python -m pyreborn3d). The headless pyreborn3d package needs none of these;
+# only pyreborn3d.render and the app entry import them.
+three-d = [
+    "numpy>=1.24",
+    "moderngl>=5.8",
+    "glfw>=2.5",
+    "pygame-ce>=2.4",
+]
 examples = [
     # No additional dependencies for examples
 ]
@@ -63,7 +71,7 @@ version = {attr = "pyreborn.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["."]  # list of folders that contain the packages (["src"] by default)
-include = ["pyreborn*"]  # package names should match these glob patterns (["*"] by default)
+include = ["pyreborn*"]  # (also matches pyreborn3d*) package names should match these glob patterns (["*"] by default)
 exclude = ["tests*"]  # exclude packages matching these glob patterns (["tests*"] by default)
 
 [tool.setuptools.package-data]

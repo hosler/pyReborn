@@ -1,0 +1,332 @@
+"""The 3D client app: ``python -m pyreborn3d --host H --port P [--udp-only] [--account A]``.
+
+A window (glfw, moderngl) showing the world the session receives. WASD moves, Space/Shift go
+up/down (Ctrl is a speed boost), click captures the mouse, Esc releases it (Esc again closes),
+[ and ] halve and double the flight speed. With no control object the free camera starts at
+the selected Camera ghost (else the first, else back from the centroid of the objects), and its
+speed and clip planes follow the size of the scene. When the link closes the HUD says why and
+the window stays open, still responsive, until it is closed.
+Tab switches between the follow camera (WASD moves the own object, which the camera chases)
+and the free camera (WASD flies the camera, the own object stays put).
+
+``--screenshot PATH --frames N [--camera x,y,z,yaw,pitch]`` renders offscreen (EGL, no
+window), saves a PNG after N frames and exits non-zero if no control object ever arrived.
+Angles of ``--camera`` are degrees: yaw 0 looks north (+y), positive turns east; positive pitch
+looks up.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import sys
+import time
+from typing import Callable, List, Optional, Tuple
+
+from .sanitize import clean_text
+from .session import Session3D
+
+MOVE_SPEED = 30.0          # world units per second
+BOOST = 4.0
+MOUSE_SENSITIVITY = 0.0025  # radians per pixel
+TITLE = "pyreborn3d"
+FRAME_SLEEP_OFFSCREEN = 0.016
+HUD_REFRESH_S = 0.25
+FRAME_TARGET_S = 1.0 / 60.0
+AUTO_VIEW_REFRESH_S = 0.5
+
+
+class FrameGuard:
+    """Runs one draw step; an exception is logged once per distinct message and the frame goes on."""
+
+    def __init__(self, log: Callable[[str], None] = lambda t: print(t, flush=True)) -> None:
+        self._log = log
+        self._seen: set = set()
+
+    def run(self, what: str, fn: Callable, *args) -> bool:
+        try:
+            fn(*args)
+            return True
+        except Exception as exc:
+            key = (what, type(exc).__name__, str(exc)[:80])
+            if key not in self._seen and len(self._seen) < 50:
+                self._seen.add(key)
+                self._log("%s failed (frame skipped): %s: %s" % (what, type(exc).__name__, clean_text(exc, 200)))
+            return False
+
+
+class AutoView:
+    """Places the free camera for a session with no control object, and fits its speed and clip planes.
+
+    Placement repeats (twice a second) until the user moves the camera or a control object arrives,
+    so a Camera selection that lands after the first ghosts still wins.
+    """
+
+    def __init__(self, place: bool) -> None:
+        self.place = place
+        self.touched = False
+        self._at = -1e9
+
+    def update(self, session: Session3D, camera, now: float) -> None:
+        if now - self._at < AUTO_VIEW_REFRESH_S:
+            return
+        self._at = now
+        from .render import space
+        world = session.world
+        _centre, radius = space.scene_extent(world)
+        camera.fit_scene(radius, terrain=world.terrain.chunk_count > 0)
+        if self.place and not self.touched and world.own_position is None and world.objects:
+            camera.position, camera.yaw, camera.pitch = space.initial_view(world)
+            camera.mode = space.MODE_FREE
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pyreborn3d", description=__doc__.splitlines()[0])
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, required=True, help="TCP port; with --udp-only the UDP port")
+    p.add_argument("--udp-only", action="store_true", help="link to host:port by UDP only (no TCP login)")
+    p.add_argument("--account", default="guest")
+    p.add_argument("--password", default="")
+    p.add_argument("--size", default="1280x720", help="window or screenshot size, WxH")
+    p.add_argument("--seconds", type=float, default=0.0, help="windowed: exit after this long (0 = until closed)")
+    p.add_argument("--screenshot", metavar="PATH", help="render offscreen, save a PNG, exit")
+    p.add_argument("--frames", type=int, default=30, help="screenshot: frames to render after the control object")
+    p.add_argument("--camera", metavar="x,y,z,yaw,pitch", help="start (and, offscreen, stay) at a free camera")
+    p.add_argument("--timeout", type=float, default=30.0, help="how long to wait for the control object")
+    p.add_argument("--no-hud", action="store_true")
+    return p
+
+
+def parse_size(text: str) -> Tuple[int, int]:
+    w, h = text.lower().split("x")
+    return int(w), int(h)
+
+
+def hud_lines(session: Session3D, camera, fps: float) -> List[str]:
+    w = session.world
+    pos = w.own_position
+    state = session.link_state.value if session.link_state is not None else "-"
+    head = ["link %s   login step %d   fps %.0f" % (state, w.login_step, fps)]
+    if session.finished:
+        why = clean_text(session.closed_reason, 120) or "no reason given"
+        head.insert(0, "LINK CLOSED: %s (close the window to exit)" % why)
+    return head + [
+            "chunks %d/256   objects %d" % (w.terrain.chunk_count, len(w.objects)),
+            ("own %.1f, %.1f, %.1f" % pos) if pos else "own -",
+            "camera %s  speed %.1f   [ ] speed, Tab: switch" % (camera.mode, camera.speed * camera.speed_scale)]
+
+
+def _make_camera(args: argparse.Namespace):
+    from .render import space
+    cam = space.Camera()
+    if args.camera:
+        cam.position, cam.yaw, cam.pitch = space.parse_camera_spec(args.camera)
+        cam.mode = space.MODE_FREE
+    else:
+        cam.mode = space.MODE_FOLLOW
+        cam.pitch = math.radians(-20.0)
+    return cam
+
+
+def _follow_own(session: Session3D, camera) -> None:
+    pos = session.world.own_position
+    if pos is not None:
+        camera.target = (pos[0], pos[1], pos[2] + 1.0)
+
+
+def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
+    import moderngl
+    import pygame
+    from .render.renderer import OffscreenTarget, Renderer
+
+    size = parse_size(args.size)
+    ctx = moderngl.create_standalone_context(backend="egl", require=330)
+    print("GL renderer: %s | %s" % (ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
+    renderer = Renderer(ctx)
+    target = OffscreenTarget(ctx, size)
+    camera = _make_camera(args)
+    guard, auto = FrameGuard(), AutoView(place=not args.camera)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < args.timeout and not session.control_seen and not session.finished:
+        session.step()
+        time.sleep(0.005)
+    got_control = session.control_seen
+    if got_control:   # the rest of the terrain follows the control object by a moment
+        until = time.monotonic() + 10.0
+        while time.monotonic() < until and session.world.terrain.chunk_count < 256 and not session.finished:
+            session.step()
+            time.sleep(0.005)
+    else:
+        print("no control object arrived", flush=True)
+    for _ in range(max(args.frames, 1)):
+        if not session.finished:
+            session.step()
+        auto.update(session, camera, time.monotonic())
+        guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
+                  (float(camera.eye[0]), float(camera.eye[1])))
+        if camera.mode == "follow":
+            _follow_own(session, camera)
+        guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
+                  [] if args.no_hud else hud_lines(session, camera, 0.0))
+        time.sleep(FRAME_SLEEP_OFFSCREEN)
+    pixels = target.read_rgb()
+    surf = pygame.image.frombytes(pixels, size, "RGB", True)
+    pygame.image.save(surf, args.screenshot)
+    print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
+        args.screenshot, size[0], size[1], session.world.terrain.chunk_count, renderer.triangles,
+        renderer.objects_drawn, renderer.labels_drawn), flush=True)
+    return 0 if got_control else 2
+
+
+def run_window(args: argparse.Namespace, session: Session3D) -> int:
+    if os.environ.get("WAYLAND_DISPLAY") and "PYGLFW_LIBRARY_VARIANT" not in os.environ:
+        os.environ["PYGLFW_LIBRARY_VARIANT"] = "wayland"
+    import glfw
+    import moderngl
+    from .render import space
+    from .render.renderer import Renderer
+
+    if not glfw.init():
+        print("glfw init failed", flush=True)
+        return 1
+    glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
+    glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
+    glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
+    glfw.window_hint(glfw.OPENGL_FORWARD_COMPAT, glfw.TRUE)
+    glfw.window_hint(glfw.SAMPLES, 4)
+    size = parse_size(args.size)
+    window = glfw.create_window(size[0], size[1], TITLE, None, None)
+    if not window:
+        glfw.terminate()
+        print("could not create a window", flush=True)
+        return 1
+    glfw.make_context_current(window)
+    glfw.swap_interval(0)   # a hidden Wayland window never gets frame callbacks: vsync would block forever
+    ctx = moderngl.create_context(require=330)
+    print("window opened %dx%d; GL renderer: %s | %s"
+          % (size[0], size[1], ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
+    renderer = Renderer(ctx)
+    camera = _make_camera(args)
+    guard, auto = FrameGuard(), AutoView(place=not args.camera)
+    captured = False
+    last_cursor: Optional[Tuple[float, float]] = None
+    started = last = time.monotonic()
+    frames = 0
+    fps = 0.0
+    fps_frames, fps_at = 0, started
+    hud_at, hud = 0.0, []
+    tab_down = False
+    bracket_down = (False, False)
+
+    def set_capture(on: bool) -> None:
+        nonlocal captured, last_cursor
+        captured = on
+        last_cursor = None
+        glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_DISABLED if on else glfw.CURSOR_NORMAL)
+
+    esc_was_down = False
+    try:
+        while not glfw.window_should_close(window):
+            now = time.monotonic()
+            dt = min(now - last, 0.1)
+            last = now
+            glfw.poll_events()
+            if args.seconds and now - started >= args.seconds:
+                break
+            finished = session.finished
+            if not finished:
+                session.step()
+            auto.update(session, camera, now)
+            # input
+            esc = glfw.get_key(window, glfw.KEY_ESCAPE) == glfw.PRESS
+            if esc and not esc_was_down:
+                if captured:
+                    set_capture(False)
+                else:
+                    break
+            esc_was_down = esc
+            if not captured and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS:
+                set_capture(True)
+            if captured:
+                cx, cy = glfw.get_cursor_pos(window)
+                if last_cursor is not None:
+                    if (cx, cy) != last_cursor:
+                        auto.touched = True
+                    camera.look((cx - last_cursor[0]) * MOUSE_SENSITIVITY, -(cy - last_cursor[1]) * MOUSE_SENSITIVITY)
+                last_cursor = (cx, cy)
+            tab = glfw.get_key(window, glfw.KEY_TAB) == glfw.PRESS
+            if tab and not tab_down:
+                auto.touched = True
+                if camera.mode == space.MODE_FOLLOW:
+                    camera.mode = space.MODE_FREE
+                    camera.position = tuple(float(v) for v in camera.eye)
+                elif session.world.own_position is not None:
+                    camera.mode = space.MODE_FOLLOW
+            tab_down = tab
+            brackets = (glfw.get_key(window, glfw.KEY_LEFT_BRACKET) == glfw.PRESS,
+                        glfw.get_key(window, glfw.KEY_RIGHT_BRACKET) == glfw.PRESS)
+            if brackets[0] and not bracket_down[0]:
+                camera.speed_scale = max(camera.speed_scale * 0.5, 1.0 / 1024)
+            if brackets[1] and not bracket_down[1]:
+                camera.speed_scale = min(camera.speed_scale * 2.0, 1024.0)
+            bracket_down = brackets
+            down = lambda k: glfw.get_key(window, k) == glfw.PRESS  # noqa: E731
+            fwd = (1.0 if down(glfw.KEY_W) else 0.0) - (1.0 if down(glfw.KEY_S) else 0.0)
+            side = (1.0 if down(glfw.KEY_D) else 0.0) - (1.0 if down(glfw.KEY_A) else 0.0)
+            vert = (1.0 if down(glfw.KEY_SPACE) else 0.0) - (1.0 if down(glfw.KEY_LEFT_SHIFT) else 0.0)
+            step = camera.speed * camera.speed_scale * dt * (BOOST if down(glfw.KEY_LEFT_CONTROL) else 1.0)
+            if fwd or side or vert:
+                auto.touched = True
+                if camera.mode == space.MODE_FREE:
+                    camera.move_free(fwd * step, side * step, vert * step)
+                elif session.world.own_position is not None and not finished:
+                    p = session.world.own_position
+                    h_fwd = (math.sin(camera.yaw), math.cos(camera.yaw))
+                    h_right = (math.cos(camera.yaw), -math.sin(camera.yaw))
+                    session.move_to((p[0] + (h_fwd[0] * fwd + h_right[0] * side) * step,
+                                     p[1] + (h_fwd[1] * fwd + h_right[1] * side) * step,
+                                     p[2] + vert * step))
+            if camera.mode == space.MODE_FOLLOW:
+                _follow_own(session, camera)
+            fbw, fbh = glfw.get_framebuffer_size(window)
+            if fbw > 0 and fbh > 0:
+                guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
+                          (float(camera.eye[0]), float(camera.eye[1])))
+                if now - hud_at >= HUD_REFRESH_S:
+                    hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps)), now
+                guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen, hud)
+            glfw.swap_buffers(window)
+            spare = FRAME_TARGET_S - (time.monotonic() - now)
+            if spare > 0:
+                time.sleep(spare)
+            frames += 1
+            fps_frames += 1
+            if now - fps_at >= 1.0:
+                fps, fps_frames, fps_at = fps_frames / (now - fps_at), 0, now
+        elapsed = time.monotonic() - started
+        print("window closed after %.1f s, %d frames (%.0f fps); chunks %d, triangles %d, objects %d, link %s" % (
+            elapsed, frames, frames / max(elapsed, 1e-6), session.world.terrain.chunk_count, renderer.triangles,
+            len(session.world.objects), session.link_state.value if session.link_state else "-"), flush=True)
+    finally:
+        renderer.release()
+        glfw.destroy_window(window)
+        glfw.terminate()
+    return 0 if session.control_seen else 2
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    t0 = time.monotonic()
+    session = Session3D(args.host, args.port, udp_only=args.udp_only, account=args.account, password=args.password,
+                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True))
+    if not session.open():
+        print("open failed: %s" % session.failure, flush=True)
+        return 1
+    try:
+        return run_offscreen(args, session) if args.screenshot else run_window(args, session)
+    finally:
+        session.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
