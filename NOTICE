@@ -1,0 +1,17 @@
+Third-party code ported into this repository
+============================================
+
+pyreborn3d/content/three_ds.py (the .3ds reader)
+  Ported from third-party/graal-client-repro/common/cpp/graal3dengine/render/read_3ds.cpp
+  Upstream project: graal-client-repro, https://github.com/squirelworks/graal-client-repro
+  Upstream licence: Apache License, Version 2.0 (full text in LICENSES/Apache-2.0.txt)
+  Changes: rewritten in Python; the chunk walk, the object/material/face-group rules and the
+  vertex normal computation follow the upstream file; hostile-input limits, a time bound and
+  numpy output arrays are additions.
+
+pyreborn3d/content/dts.py (the .dts reader)
+  Ported from third-party/graal-client-repro/common/cpp/graal3dengine/render/read_dts.cpp
+  Upstream project: graal-client-repro, https://github.com/squirelworks/graal-client-repro
+  Upstream licence: Apache License, Version 2.0 (full text in LICENSES/Apache-2.0.txt)
+  The upstream file itself cites the Torque3D shape reader (MIT) as its layout source.
+  Changes: rewritten in Python; hostile-input limits, a time bound and numpy output arrays are additions.

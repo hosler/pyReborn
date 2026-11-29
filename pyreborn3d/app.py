@@ -10,7 +10,9 @@ Tab switches between the follow camera (WASD moves the own object, which the cam
 and the free camera (WASD flies the camera, the own object stays put).
 
 ``--screenshot PATH --frames N [--camera x,y,z,yaw,pitch]`` renders offscreen (EGL, no
-window), saves a PNG after N frames and exits non-zero if no control object ever arrived.
+window), saves a PNG after N frames and exits non-zero if neither a control object nor any ghost arrived
+(a server that selects no control object is settled after ``--settle`` seconds and its ghosts are drawn).
+Shapes and textures come from the session's download cache for the host and port, or ``--assets DIR``.
 Angles of ``--camera`` are degrees: yaw 0 looks north (+y), positive turns east; positive pitch
 looks up.
 """
@@ -34,6 +36,8 @@ FRAME_SLEEP_OFFSCREEN = 0.016
 HUD_REFRESH_S = 0.25
 FRAME_TARGET_S = 1.0 / 60.0
 AUTO_VIEW_REFRESH_S = 0.5
+ASSET_WAIT_S = 12.0        # screenshot: how long to wait for the session's file requests
+MAX_EXTRA_FRAMES = 600     # screenshot: frames added while the store still has files to load
 
 
 class FrameGuard:
@@ -75,7 +79,8 @@ class AutoView:
         world = session.world
         _centre, radius = space.scene_extent(world)
         camera.fit_scene(radius, terrain=world.terrain.chunk_count > 0)
-        if self.place and not self.touched and world.own_position is None and world.objects:
+        free_view = world.own_position is None or world.control_class == "Camera"   # a Camera control object IS the eye
+        if self.place and not self.touched and free_view and world.objects:
             camera.position, camera.yaw, camera.pitch = space.initial_view(world)
             camera.mode = space.MODE_FREE
 
@@ -85,8 +90,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, required=True, help="TCP port; with --udp-only the UDP port")
     p.add_argument("--udp-only", action="store_true", help="link to host:port by UDP only (no TCP login)")
-    p.add_argument("--account", default="guest")
-    p.add_argument("--password", default="")
+    p.add_argument("--account", default=None)
+    p.add_argument("--password", default=None)
+    p.add_argument("--saved-credentials", action="store_true",
+                   help="take account and password from the saved pyReborn prefs")
     p.add_argument("--size", default="1280x720", help="window or screenshot size, WxH")
     p.add_argument("--seconds", type=float, default=0.0, help="windowed: exit after this long (0 = until closed)")
     p.add_argument("--screenshot", metavar="PATH", help="render offscreen, save a PNG, exit")
@@ -94,7 +101,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--camera", metavar="x,y,z,yaw,pitch", help="start (and, offscreen, stay) at a free camera")
     p.add_argument("--timeout", type=float, default=30.0, help="how long to wait for the control object")
     p.add_argument("--no-hud", action="store_true")
+    p.add_argument("--assets", metavar="DIR", help="directory to load shapes and textures from "
+                   "(default: the session's download cache for this host and port)")
+    p.add_argument("--settle", type=float, default=4.0,
+                   help="screenshot: with ghosts but no control object, wait this long after the last new ghost")
     return p
+
+
+def make_asset_store(args: argparse.Namespace):
+    """The store the renderer reads shapes and textures from: ``--assets`` or the download cache."""
+    from pathlib import Path
+    from pyreborn.asset_paths import server_cache_dir
+    from .content.assets import AssetStore
+    return AssetStore(Path(args.assets) if args.assets else server_cache_dir(args.host, args.port))
 
 
 def parse_size(text: str) -> Tuple[int, int]:
@@ -142,40 +161,65 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
     size = parse_size(args.size)
     ctx = moderngl.create_standalone_context(backend="egl", require=330)
     print("GL renderer: %s | %s" % (ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
-    renderer = Renderer(ctx)
-    target = OffscreenTarget(ctx, size)
-    camera = _make_camera(args)
-    guard, auto = FrameGuard(), AutoView(place=not args.camera)
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < args.timeout and not session.control_seen and not session.finished:
-        session.step()
-        time.sleep(0.005)
-    got_control = session.control_seen
-    if got_control:   # the rest of the terrain follows the control object by a moment
-        until = time.monotonic() + 10.0
-        while time.monotonic() < until and session.world.terrain.chunk_count < 256 and not session.finished:
+    store = make_asset_store(args)
+    try:
+        renderer = Renderer(ctx, store)
+        target = OffscreenTarget(ctx, size)
+        camera = _make_camera(args)
+        guard, auto = FrameGuard(), AutoView(place=not args.camera)
+        t0 = time.monotonic()
+        last_n, last_change = 0, t0
+        while time.monotonic() - t0 < args.timeout and not session.control_seen and not session.finished:
             session.step()
+            now = time.monotonic()
+            if len(session.world.objects) != last_n:
+                last_n, last_change = len(session.world.objects), now
+            if last_n and now - last_change >= args.settle:
+                break    # ghosts but no control object (a server that selects none): settled
             time.sleep(0.005)
-    else:
-        print("no control object arrived", flush=True)
-    for _ in range(max(args.frames, 1)):
-        if not session.finished:
+        got_control = session.control_seen
+        ghosts_only = not got_control and len(session.world.objects) > 0
+        if got_control:   # the rest of the terrain follows the control object by a moment
+            until = time.monotonic() + 10.0
+            while (time.monotonic() < until and session.world.terrain.present and session.world.terrain.chunk_count < 256
+                   and not session.finished):
+                session.step()
+                time.sleep(0.005)
+        elif ghosts_only:
+            print("no control object; rendering the %d ghosts that arrived" % len(session.world.objects), flush=True)
+        else:
+            print("no control object arrived", flush=True)
+        until = time.monotonic() + ASSET_WAIT_S    # let the file requests finish before the pictures are taken
+        while time.monotonic() < until and not session.assets_idle and not session.finished:
             session.step()
-        auto.update(session, camera, time.monotonic())
-        guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
-                  (float(camera.eye[0]), float(camera.eye[1])))
-        if camera.mode == "follow":
-            _follow_own(session, camera)
-        guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
-                  [] if args.no_hud else hud_lines(session, camera, 0.0))
-        time.sleep(FRAME_SLEEP_OFFSCREEN)
-    pixels = target.read_rgb()
-    surf = pygame.image.frombytes(pixels, size, "RGB", True)
-    pygame.image.save(surf, args.screenshot)
-    print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
-        args.screenshot, size[0], size[1], session.world.terrain.chunk_count, renderer.triangles,
-        renderer.objects_drawn, renderer.labels_drawn), flush=True)
-    return 0 if got_control else 2
+            time.sleep(0.01)
+        frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
+        while frames_left > 0 or (extra > 0 and store.busy):
+            frames_left -= 1
+            if frames_left < 0:
+                extra -= 1
+            if not session.finished:
+                session.step()
+            auto.update(session, camera, time.monotonic())
+            guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
+                      (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
+            if camera.mode == "follow":
+                _follow_own(session, camera)
+            guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
+                      [] if args.no_hud else hud_lines(session, camera, 0.0))
+            time.sleep(FRAME_SLEEP_OFFSCREEN)
+        pixels = target.read_rgb()
+        surf = pygame.image.frombytes(pixels, size, "RGB", True)
+        pygame.image.save(surf, args.screenshot)
+        print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
+            args.screenshot, size[0], size[1], session.world.terrain.chunk_count, renderer.triangles,
+            renderer.objects_drawn, renderer.labels_drawn), flush=True)
+        print("assets: shapes %d loaded %d failed, images %d loaded %d failed; shapes drawn %d" % (
+            store.shapes_loaded, store.shapes_failed, store.images_loaded, store.images_failed, renderer.shapes_drawn),
+            flush=True)
+        return 0 if got_control or ghosts_only else 2
+    finally:
+        store.close()      # stops the asset worker
 
 
 def run_window(args: argparse.Namespace, session: Session3D) -> int:
@@ -205,7 +249,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     ctx = moderngl.create_context(require=330)
     print("window opened %dx%d; GL renderer: %s | %s"
           % (size[0], size[1], ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
-    renderer = Renderer(ctx)
+    renderer = Renderer(ctx, make_asset_store(args))
     camera = _make_camera(args)
     guard, auto = FrameGuard(), AutoView(place=not args.camera)
     captured = False
@@ -291,7 +335,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
             fbw, fbh = glfw.get_framebuffer_size(window)
             if fbw > 0 and fbh > 0:
                 guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
-                          (float(camera.eye[0]), float(camera.eye[1])))
+                          (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
                 if now - hud_at >= HUD_REFRESH_S:
                     hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps)), now
                 guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen, hud)
@@ -308,7 +352,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
             elapsed, frames, frames / max(elapsed, 1e-6), session.world.terrain.chunk_count, renderer.triangles,
             len(session.world.objects), session.link_state.value if session.link_state else "-"), flush=True)
     finally:
-        renderer.release()
+        renderer.release()      # also stops the asset worker
         glfw.destroy_window(window)
         glfw.terminate()
     return 0 if session.control_seen else 2
@@ -317,7 +361,9 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     t0 = time.monotonic()
-    session = Session3D(args.host, args.port, udp_only=args.udp_only, account=args.account, password=args.password,
+    from .bot import _credentials
+    account, password = _credentials(args)
+    session = Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
                         on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True))
     if not session.open():
         print("open failed: %s" % session.failure, flush=True)

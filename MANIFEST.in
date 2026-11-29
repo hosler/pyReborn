@@ -5,3 +5,5 @@ include pyproject.toml
 recursive-include pyreborn *.json *.dat *.ttf *.png
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
+include NOTICE
+recursive-include LICENSES *.txt

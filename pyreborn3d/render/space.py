@@ -232,11 +232,11 @@ def _aim(eye: Sequence[float], target: Sequence[float]) -> Tuple[float, float]:
 def initial_view(world) -> Tuple[Vec3, float, float]:
     """A sensible free-camera start when the server named no control object.
 
-    At the selected Camera ghost if there is one, else the first Camera ghost (lowest index), looking
-    at the centroid of the other objects; with no Camera, back and above the centroid looking at it.
+    At the selected Camera ghost if there is one, else a Camera control object, else the first Camera ghost
+    (lowest index), looking at the centroid of the other objects; with no Camera, back and above the centroid looking at it.
     """
     cams = sorted(i for i, o in world.objects.items() if o.class_name == "Camera")
-    cam_index = world.camera_index if world.camera_index in cams else (cams[0] if cams else None)
+    cam_index = next((i for i in (world.camera_index, world.control_index) if i in cams), cams[0] if cams else None)
     others = [o.position for o in world.objects.values() if o.class_name == "GameObject"]
     if cam_index is not None:
         eye = world.objects[cam_index].position

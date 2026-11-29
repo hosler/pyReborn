@@ -257,6 +257,11 @@ class Session3D:
                 self.assets_requested.append(name)
                 self._asset_inflight.add(name)
 
+    @property
+    def assets_idle(self) -> bool:
+        """No asset request is queued or on the wire."""
+        return not self._asset_queue and not self._asset_inflight
+
     def stats(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"assets_wanted": len(self.assets_wanted),
                                "assets_requested": len(self.assets_requested)}

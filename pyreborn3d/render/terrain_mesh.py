@@ -12,7 +12,7 @@ counter-clockwise triangles (seen from above, +z) per square.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -73,8 +73,13 @@ def height_colors(z: np.ndarray, slope: np.ndarray) -> np.ndarray:
     return rgb * (1.0 - t) + np.asarray(ROCK_COLOR) * t
 
 
-def build_chunk_mesh(terrain: Any, cx: int, cy: int) -> ChunkMesh:
+def build_chunk_mesh(terrain: Any, cx: int, cy: int, usable: Optional[Callable[[int], bool]] = None
+                     ) -> ChunkMesh:
     """Mesh for chunk (cx, cy) of ``terrain`` (needs ``chunks``, ``square_size``, ``origin``).
+
+    ``usable(material_id)`` says whether a material has a texture to draw with: the squares that
+    do are left out of this height/slope-coloured mesh and come back from
+    :func:`textured_groups` (``textured`` below).
 
     Raises KeyError when the chunk is absent and ValueError for a square size of zero.
     """
@@ -98,13 +103,63 @@ def build_chunk_mesh(terrain: Any, cx: int, cy: int) -> ChunkMesh:
     vertices = np.concatenate([pos, normals, colors], axis=-1).reshape(-1, 9).astype(np.float32)
 
     holes = np.asarray(chunk.holes, dtype=bool).reshape(CHUNK, CHUNK)
-    sy, sx = np.nonzero(~holes)
+    textured = textured_mask(chunk, usable) if usable is not None else None
+    sy, sx = np.nonzero(~holes if textured is None else ~holes & ~textured)
     a = sy * VERTS + sx
     b = a + 1
     c = a + VERTS + 1
     d = a + VERTS
     indices = np.stack([a, b, c, a, c, d], axis=-1).reshape(-1).astype(np.uint16)
     return ChunkMesh(vertices, indices)
+
+
+#: A texture repeats once per this many squares.
+TEXTURE_SQUARES = 8
+MAX_MATERIAL_ID = 31
+
+
+def textured_mask(chunk: Any, usable: Callable[[int], bool]) -> np.ndarray:
+    """Boolean (16, 16): squares that are not holes and whose primary material has a texture."""
+    prim = np.asarray(chunk.materials, dtype=np.int64).reshape(CHUNK, CHUNK)
+    ok = np.zeros(MAX_MATERIAL_ID + 1, dtype=bool)
+    for m in range(MAX_MATERIAL_ID + 1):
+        ok[m] = bool(usable(m))
+    holes = np.asarray(chunk.holes, dtype=bool).reshape(CHUNK, CHUNK)
+    in_range = (prim >= 0) & (prim <= MAX_MATERIAL_ID)
+    return in_range & ok[np.clip(prim, 0, MAX_MATERIAL_ID)] & ~holes
+
+
+def textured_groups(chunk: Any, mesh: ChunkMesh, usable: Callable[[int], bool]
+                    ) -> Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]]:
+    """Per (primary, secondary) material pair: (vertices float32 (n, 7), indices uint16).
+
+    Vertices are per square (position, normal, primary weight) so each square carries its own
+    blend: the weight is blend / 15 for a blended square whose partner has a texture too, else 1.
+    A square of one material uses the same id for both slots. Assumption (not verified against a
+    live terrain here): the weight is constant across the square rather than bilinear.
+    """
+    textured = textured_mask(chunk, usable)
+    if not textured.any():
+        return {}
+    grid = mesh.vertices.reshape(VERTS, VERTS, 9)
+    prim = np.asarray(chunk.materials, dtype=np.int64).reshape(CHUNK, CHUNK)
+    sec = np.asarray(chunk.secondary, dtype=np.int64).reshape(CHUNK, CHUNK)
+    blend = np.asarray(chunk.blend, dtype=np.int64).reshape(CHUNK, CHUNK)
+    ok = np.array([bool(usable(m)) for m in range(MAX_MATERIAL_ID + 1)])
+    sec_ok = (sec >= 0) & (sec <= MAX_MATERIAL_ID) & ok[np.clip(sec, 0, MAX_MATERIAL_ID)] & (blend > 0)
+    partner = np.where(sec_ok, sec, prim)
+    weight = np.where(sec_ok, np.clip(blend, 0, 15) / 15.0, 1.0)
+    out: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+    pairs = {(int(a), int(b)) for a, b in zip(prim[textured], partner[textured])}
+    for pa, pb in sorted(pairs):
+        sy, sx = np.nonzero(textured & (prim == pa) & (partner == pb))
+        corners = np.stack([grid[sy, sx], grid[sy, sx + 1], grid[sy + 1, sx + 1], grid[sy + 1, sx]], axis=1)  # (k,4,9)
+        w = np.broadcast_to(weight[sy, sx][:, None, None], (len(sy), 4, 1))
+        verts = np.concatenate([corners[..., 0:6], w], axis=-1).reshape(-1, 7).astype(np.float32)
+        base = (np.arange(len(sy)) * 4)[:, None]
+        idx = (base + np.array([[0, 1, 2, 0, 2, 3]])).reshape(-1).astype(np.uint16)
+        out[(pa, pb)] = (verts, idx)
+    return out
 
 
 def with_neighbours(coords, existing) -> list:
