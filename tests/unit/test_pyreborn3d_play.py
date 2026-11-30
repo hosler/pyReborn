@@ -479,7 +479,7 @@ class FakeSession:
 
     def __init__(self, terrain=None, control_class="GameObject"):
         self.world = SimpleNamespace(terrain=terrain or SimpleNamespace(square_size=0), objects={}, control_index=1,
-                                     control_class=control_class)
+                                     control_class=control_class, camera_index=-1)
         self.world.control_object = SimpleNamespace(index=1, class_name=control_class, position=(0.0, 0.0, 5.0),
                                                     nickname="me", name="Player_me", chat="")
         self.world.objects[1] = self.world.control_object
@@ -738,3 +738,83 @@ def test_pure_modules_import_no_graphics_or_numpy():
             "print(bad)\nsys.exit(1 if bad else 0)\n")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def _camera(s, position, mode, index=5):
+    s.world.objects[index] = SimpleNamespace(index=index, class_name="Camera", position=position, camera_mode=mode,
+                                             follow_ghost=-1)
+    s.world.camera_index = index
+
+
+def test_server_camera_mode_one_looks_at_the_own_object():
+    s = FakeSession()
+    _camera(s, (0.0, -10.0, 5.0), mode=1)                 # ten south of the player at the same height
+    f = play.Play(s).tick(0.02, 0.0)
+    assert f.mode == play.MODE_SERVER_LOOK and f.eye == (0.0, -10.0, 5.0) and f.avatar_visible
+    assert f.yaw == pytest.approx(0.0) and f.pitch == pytest.approx(0.0)         # north, level
+    _camera(s, (-10.0, 0.0, 15.0), mode=1)                # west and above: looks east and down
+    f = play.Play(s).tick(0.02, 0.0)
+    assert f.yaw == pytest.approx(math.pi / 2) and f.pitch == pytest.approx(-math.atan2(10.0, 10.0))
+
+
+@pytest.mark.parametrize("mode, follow_class, position", [
+    (0, "GameObject", (0.0, -10.0, 5.0)),                  # mode 0 changes nothing
+    (1, "Camera", (0.0, -10.0, 5.0)),                      # a Camera that is itself the control object
+    (1, "GameObject", (float("nan"), 0.0, 0.0)),           # unusable position
+    (1, "GameObject", (0.0, 0.0, 5.0)),                    # on the object: nothing to turn to
+])
+def test_server_camera_leaves_the_view_alone_outside_mode_one(mode, follow_class, position):
+    s = FakeSession(control_class=follow_class)
+    _camera(s, position, mode=mode)
+    f = play.Play(s).tick(0.02, 0.0)
+    assert f.mode != play.MODE_SERVER_LOOK
+
+
+def test_a_non_camera_ghost_named_as_camera_is_ignored():
+    s = FakeSession()
+    _camera(s, (0.0, -10.0, 5.0), mode=1)
+    s.world.objects[5].class_name, s.world.objects[5].angle = "GameObject", 0.0
+    assert play.Play(s).tick(0.02, 0.0).mode != play.MODE_SERVER_LOOK
+
+
+def test_demo_stats_count_distinct_positions_and_script_time():
+    st = demo.DemoStats()
+    assert st.summary() == "no frames"
+    for i, (pos, sec) in enumerate([((0.0, 0.0, 0.0), 0.002), ((0.0, 0.0, 0.0), 0.004), ((1.0, 0.0, 0.0), 0.010)]):
+        st.frame(10.0 + i, sec, pos, pos)
+    text = st.summary()
+    assert "3 frames over 2.0 s" in text and "median 4.00 max 10.00" in text and "placed 2 (1.0/s)" in text
+
+
+def test_gui_click_demo_stands_still_and_clicks_once():
+    d = demo.DemoScript("gui-click", 10.0)
+    inp = InputState()
+    inp.set_move(forward=1.0)
+    assert d.drive(inp, 1.0) is None and inp.drive().forward == 0.0
+    assert not d.through_scripts and not d.click_due(2.0) and d.click_due(6.0) and not d.click_due(7.0)
+    assert not demo.DemoScript("walk", 10.0).click_due(9.0)
+
+
+def test_first_button_is_found_in_the_first_visible_root():
+    pytest.importorskip("pygame")
+    from pyreborn3d.app import first_button_centre
+    from pyreborn.game.gs2_gui.basic_controls import GuiButtonBaseCtrl
+
+    class Box:
+        def __init__(self, children=(), visible=True):
+            self.children, self.visible = list(children), visible
+
+    class Button(GuiButtonBaseCtrl):
+        def __init__(self):                       # a bare control: only rect() and visible are read
+            self.visible = True
+            self.children = []
+
+        def rect(self):
+            import pygame
+            return pygame.Rect(100, 50, 40, 20)
+
+    hidden = Box([Button()], visible=False)
+    gui = SimpleNamespace(roots=[hidden, Box([Box(), Box([Button()])])])
+    assert first_button_centre(gui) == (120, 60)
+    assert first_button_centre(SimpleNamespace(roots=[hidden])) is None
+    assert first_button_centre(SimpleNamespace(roots=[])) is None

@@ -1,7 +1,9 @@
 """Sky box geometry (pure numpy): five faces around the eye, following the original client's layout.
 
-Faces 0 to 3 are the sides (entries of the Sky texture list: front is -y, then +x, +y, -x), face 4
-is the top. A side shows only the half above the horizon (the image's upper half), and its lowest
+Faces 0 to 3 are the sides (entries of the Sky texture list: behind is -y, then +x (right), +y (ahead), -x),
+face 4 is the top and face 5 the bottom, which the Sky draws as a floor only when its second flag is set
+(third-party/Graal_analysis/torque/3d-win10-sky-prefs-scripting-512-2026-11-26.md, T3D-086; the notes do not say
+how the picture is turned: it is laid like the top face, north at the picture's top). A side shows only the half above the horizon (the image's upper half), and its lowest
 band fades into the fog colour. Vertex layout: float32 x 6 (position, u, v, fog). Positions are for
 a box of half-size 1 centred on the eye; scale them by half the far plane.
 """
@@ -13,7 +15,8 @@ import numpy as np
 
 #: Share of the box half-height, above the horizon, that fades into the fog colour.
 FOG_BAND = 0.25
-SKY_FACES = 5
+SKY_FACES = 6
+BOTTOM_FACE = 5        # sides 0-3, top 4, bottom 5
 
 # (outward direction, direction of the image's left edge seen from inside)
 _SIDES = (((0, -1, 0), (-1, 0, 0)), ((1, 0, 0), (0, -1, 0)), ((0, 1, 0), (1, 0, 0)), ((-1, 0, 0), (0, 1, 0)))
@@ -39,4 +42,6 @@ def build_sky_faces() -> List[np.ndarray]:
     uv = [(0, 0), (1, 0), (1, 1), (0, 1)]
     quad = [[x, y, 1.0, u, v, 0.0] for (x, y), (u, v) in zip(top, uv)]
     faces.append(np.array([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]], dtype=np.float32))
+    floor = [[x, y, -1.0, u, v, 0.0] for (x, y), (u, v) in zip(top, uv)]
+    faces.append(np.array([floor[0], floor[1], floor[2], floor[0], floor[2], floor[3]], dtype=np.float32))
     return faces

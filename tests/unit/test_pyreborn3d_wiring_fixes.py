@@ -58,12 +58,12 @@ def test_cut_resolves_4096_overridden_objects_under_10ms():
     eye = np.array([0.0, 0.0, 0.0])
     args = (list(w.objects.values()), {}, w.overrides.objects, -1, eye, 1024)
     cold = time.perf_counter()
-    first = select_visible(*args)
+    first = select_visible(*args, max_distance=1e9)     # this test is about the cap, not the distance cut
     cold = time.perf_counter() - cold
     best = 1e9
     for _ in range(5):
         t = time.perf_counter()
-        again = select_visible(*args)
+        again = select_visible(*args, max_distance=1e9)
         best = min(best, time.perf_counter() - t)
     print("cold %.1f ms, warm %.1f ms" % (cold * 1e3, best * 1e3))
     assert [o.index for o in again] == [o.index for o in first] and len(first) == 1024

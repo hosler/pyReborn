@@ -31,6 +31,11 @@ SEND_INTERVAL_S = 0.032       # the link's own minimum spacing of data packets (
 SNAP_HEIGHTS = 16.0           # a glide longer than this many character heights is a teleport
 CHAT_PANEL_LINES = 6
 MODE_SCRIPT = "script"
+#: The server's Camera ghost is in mode 1 ("look at the player's own object"): the view stands at that camera and
+#: turns to the control object (third-party/Graal_analysis/torque/3d-formats-renderer-camera-by-build.md, lab).
+MODE_SERVER_LOOK = "server-look"
+CAMERA_MODE_LOOK_AT_OWN = 1
+PITCH_LIMIT = math.radians(89.0)
 SCRIPT_GRACE_S = 0.5          # scripts keep the control this long after a step that produced no output
 
 
@@ -179,10 +184,33 @@ class Play:
         frame.own_index = world.control_index
         frame.box_unit = self.scale.height
         frame.mode = ctl.mode
+        self._server_camera_view(frame, world, own)
         frame.poses = self._glide(world, now, skip=world.control_index)
         if ctl.mode != MODE_FREE or world.control_class == "Camera":
             frame.poses[world.control_index] = (pose.position, pose.yaw)
         return frame
+
+    @staticmethod
+    def _server_camera_view(frame: Frame, world: Any, own: Any) -> None:
+        """Mode 1 of the Camera ghost the server selected: draw from that camera, turned to the own object.
+        Only that case is documented: mode 0 and the follow index change nothing, and a Camera that is itself
+        the control object has no other object to look at. Unusable positions leave the view as it was."""
+        cam = world.objects.get(world.camera_index) if world.camera_index >= 0 else None
+        if (cam is None or cam.class_name != "Camera" or cam.camera_mode != CAMERA_MODE_LOOK_AT_OWN
+                or world.control_class == "Camera" or cam is own):
+            return
+        eye, target = tuple(cam.position), tuple(own.position)
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in eye + target):
+            return
+        dx, dy, dz = target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]
+        flat = math.hypot(dx, dy)
+        if flat < 1e-9 and abs(dz) < 1e-9:
+            return                                  # the camera is on the object: nothing to turn to
+        frame.eye = eye  # type: ignore[assignment]
+        frame.yaw = (math.atan2(dx, dy) if flat > 1e-9 else frame.yaw) % (2.0 * math.pi)
+        frame.pitch = min(max(math.atan2(dz, flat), -PITCH_LIMIT), PITCH_LIMIT)
+        frame.avatar_visible = True
+        frame.mode = MODE_SERVER_LOOK
 
     def _scripted(self, frame: Frame, world: Any, now: float, out: Any) -> Frame:
         """Scripts drive the control object: nothing of the built-in controller runs."""

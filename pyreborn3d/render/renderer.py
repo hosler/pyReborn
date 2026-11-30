@@ -26,12 +26,13 @@ import moderngl
 import numpy as np
 
 from . import space
+from . import water as water_mod
 from .. import figure
 from ..controls import HOLE, MISSING, OUTSIDE, sample_terrain
 from .gpu_assets import GpuAssets
 from .object_shaders import ObjectShaders
 from .server_shaders import DrawState, ServerProgram, ShaderCache, native_scale
-from .sky_box import SKY_FACES, build_sky_faces
+from .sky_box import BOTTOM_FACE, SKY_FACES, build_sky_faces
 from ..content.assets import AssetStore
 from ..sanitize import clamp_floats, clean_text, finite
 from ..world import (DEFAULT_AMBIENT, DEFAULT_LIGHT_TO, DEFAULT_SKY_RGB, DEFAULT_VISIBLE_DISTANCE,
@@ -66,6 +67,10 @@ MAX_CHUNK_REBUILDS = 8
 LABEL_NAME_CHARS = 64
 MAX_VISIBLE_DISTANCE = 100000.0
 MAX_MATERIALS = 32
+#: The real client stops drawing an object whose centre is more than about 1000-1050 units from the camera, all
+#: at once, no fade, whatever the Sky's visible distance says (3d-scoping-interiors-limits-512, lab). The low end
+#: of that band; applied to GameObjects (terrain, water and the sky are not cut by it).
+OBJECT_CUT_DISTANCE = 1000.0
 
 _LIT_VERT = """
 #version 330
@@ -139,6 +144,31 @@ void main() {
     rgb *= u_ambient_rgb + u_sun_rgb * d;
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(rgb, u_fog_color, f), 1.0);
+}
+"""
+_WATER_VERT = """
+#version 330
+uniform mat4 u_vp; uniform float u_time; uniform float u_wave; uniform float u_bias;
+in vec3 in_pos;
+out vec3 v_world;
+void main() {
+    // the lab fit: 0.25 * m * (sin(w t + k x) + sin(w t + k y)), x and y in world units
+    float h = 0.25 * u_wave * (sin(0.983 * u_time + 0.050 * in_pos.x) + sin(0.983 * u_time + 0.050 * in_pos.y));
+    vec3 p = vec3(in_pos.xy, in_pos.z + h);
+    v_world = p;
+    gl_Position = u_vp * vec4(p, 1.0);
+    gl_Position.z -= u_bias * gl_Position.w;
+}
+"""
+_WATER_FRAG = """
+#version 330
+uniform sampler2D u_tex; uniform float u_has_tex; uniform float u_alpha; uniform vec3 u_tint; uniform float u_repeat;
+uniform vec3 u_cam; uniform vec3 u_fog_color; uniform vec2 u_fog_range;
+in vec3 v_world; out vec4 f_color;
+void main() {
+    vec3 rgb = mix(u_tint, texture(u_tex, v_world.xy / u_repeat).rgb, u_has_tex);
+    float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
+    f_color = vec4(mix(rgb, u_fog_color, f), u_alpha);
 }
 """
 _SHAPE_VERT = """
@@ -252,8 +282,9 @@ class SceneView:
 
 
 def select_visible(objects: Any, poses: Dict[int, Any], overrides: Dict[int, Any], hide_index: int,
-                   eye: Sequence[float], limit: int) -> List[Any]:
-    """The nearest ``limit`` visible GameObjects with finite positions, nearest first.
+                   eye: Sequence[float], limit: int, max_distance: float = OBJECT_CUT_DISTANCE) -> List[Any]:
+    """The nearest ``limit`` visible GameObjects with finite positions within ``max_distance`` of the eye
+    (centre distance, a hard cut), nearest first.
 
     ``poses`` are the app's drawn poses, ``overrides`` the script overrides by ghost index. Per object only
     the script's ``visible`` flag and position are read, from the override's resolved values (cached per
@@ -281,6 +312,7 @@ def select_visible(objects: Any, poses: Dict[int, Any], overrides: Dict[int, Any
     arr = np.asarray(where, dtype=np.float64)
     d2 = ((arr - eye) ** 2).sum(axis=1)
     d2[~np.isfinite(d2)] = np.inf
+    d2[d2 > max_distance * max_distance] = np.inf
     order = np.argsort(d2, kind="stable")[:limit]
     return [objs[i] for i in order if np.isfinite(d2[i])]
 
@@ -391,6 +423,7 @@ class Renderer:
         self.sky = ctx.program(vertex_shader=_SKY_VERT, fragment_shader=_SKY_FRAG)
         self.shape_prog = ctx.program(vertex_shader=_SHAPE_VERT, fragment_shader=_SHAPE_FRAG)
         self.terrain_prog = ctx.program(vertex_shader=_TERRAIN_VERT, fragment_shader=_TERRAIN_FRAG)
+        self.water_prog = ctx.program(vertex_shader=_WATER_VERT, fragment_shader=_WATER_FRAG)
         self.skybox = ctx.program(vertex_shader=_SKYBOX_VERT, fragment_shader=_SKYBOX_FRAG)
         self.flat = ctx.program(vertex_shader=_FLAT_VERT, fragment_shader=_FLAT_FRAG)
         self.fig = ctx.program(vertex_shader=_FIG_VERT, fragment_shader=_LIT_FRAG)
@@ -420,6 +453,11 @@ class Renderer:
         self._text: Dict[Tuple[str, int, Tuple[int, ...]], Tuple[moderngl.Texture, int, int]] = {}
         self._hud_key: Optional[Tuple[str, ...]] = None
         self._hud: Optional[Tuple[moderngl.Texture, int, int]] = None
+        #: world index -> (mesh key, mesh) of the water blocks drawn last frame
+        self._water: Dict[int, Tuple[Any, _Mesh]] = {}
+        self.water_drawn = 0
+        #: seconds for the wave phase; replaceable (tests pin it)
+        self.water_clock = time.monotonic
         self._eye_xy = (0.0, 0.0)
         self._vp_bytes = space.gl_bytes(np.identity(4))
         self._view = SceneView()
@@ -568,6 +606,7 @@ class Renderer:
         objects = self._visible_objects(world, eye)
         self._draw_shadows(world, objects, vp)
         self._draw_objects(world, objects)
+        self._draw_water(world, eye, env, vp)
 
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
@@ -609,12 +648,63 @@ class Renderer:
                     tex.use(unit)
                 mesh.vao.render(moderngl.TRIANGLES)
 
+    def _draw_water(self, world: Any, eye: np.ndarray, env: EffectiveEnvironment, vp: np.ndarray) -> None:
+        """Water blocks: translucent surfaces after every opaque pass (terrain, shapes, shadows), before labels
+        and overlays. Depth-tested but not depth-writing, so terrain and objects below show through and a later
+        surface is not hidden by an earlier one; blocks are drawn far to near. The surface is biased toward the
+        camera in clip space (water.DEPTH_BIAS) so it wins an exact tie with the terrain at the shoreline."""
+        surfs = water_mod.surfaces(getattr(world, "water", None) or {})
+        self.water_drawn = 0
+        live = {s.index for s in surfs}
+        for index in [i for i in self._water if i not in live]:
+            self._water.pop(index)[1].release()
+        if not surfs:
+            return
+        ctx, prog = self.ctx, self.water_prog
+        ex, ey = float(eye[0]), float(eye[1])
+        surfs.sort(key=lambda s: -((s.centre[0] - ex) ** 2 + (s.centre[1] - ey) ** 2))
+        for name, val in self._light_uniforms(env, eye):
+            if name in ("u_cam", "u_fog_color", "u_fog_range"):
+                _set(prog, name, val)
+        _set(prog, "u_vp", space.gl_bytes(vp))
+        _set(prog, "u_bias", water_mod.DEPTH_BIAS)
+        _set(prog, "u_repeat", water_mod.TEXTURE_METRES)
+        _set(prog, "u_time", float(self.water_clock() % water_mod.WAVE_PERIOD))
+        _set(prog, "u_tex", 0)
+        ctx.enable(moderngl.DEPTH_TEST | moderngl.BLEND)
+        ctx.disable(moderngl.CULL_FACE)               # seen from below as well
+        ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        ctx.depth_mask = False
+        for surf in surfs:
+            hit = self._water.get(surf.index)
+            if hit is None or hit[0] != surf.key():
+                if hit is not None:
+                    hit[1].release()
+                verts, idx = water_mod.surface_mesh(surf)
+                hit = (surf.key(), _Mesh(ctx, prog, verts, idx, layout=("3f", ("in_pos",))))
+                self._water[surf.index] = hit
+            tex = self.gpu.texture(surf.texture) if surf.texture else None
+            if tex is not None:
+                tex.repeat_x = tex.repeat_y = True
+                tex.use(0)
+            _set(prog, "u_has_tex", 1.0 if tex is not None else 0.0)
+            _set(prog, "u_alpha", float(surf.alpha))
+            _set(prog, "u_tint", water_mod.TINT)
+            _set(prog, "u_wave", float(surf.wave))
+            hit[1].vao.render(moderngl.TRIANGLES)
+            self.water_drawn += 1
+        ctx.depth_mask = True
+        ctx.enable(moderngl.CULL_FACE)
+
     def _draw_sky_box(self, sky: Any, camera: space.Camera, aspect: float, fog: Tuple[float, float, float]) -> None:
         """The textured box faces whose images are loaded; a face without its image stays the gradient."""
         if sky is None or not sky.init or not sky.options[0]:
             return
         names = [n.strip() for n in sky.textures.split(",")][:SKY_FACES]
-        faces = [(i, self.gpu.texture(n)) for i, n in enumerate(names) if n and n != "-"]
+        # entry 5 is the bottom face, drawn as a floor only when the second sky flag asks for it
+        draw_bottom = bool(sky.options[1])
+        faces = [(i, self.gpu.texture(n)) for i, n in enumerate(names)
+                 if n and n != "-" and (i != BOTTOM_FACE or draw_bottom)]
         faces = [(i, t) for i, t in faces if t is not None]
         if not faces:
             return
@@ -1009,6 +1099,9 @@ class Renderer:
             mesh.release()
         self.chunks.clear()
         self.chunk_groups.clear()
+        for _key, mesh in self._water.values():
+            mesh.release()
+        self._water.clear()
         for pair in self._figures.values():
             for inst in pair:
                 inst.release()

@@ -30,10 +30,12 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tu
 
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated,
                                     Link3D, LinkState, LoginStep, Rejected, TextChannelMessage)
+from reborn_protocol.link3d.link_events import TerrainChunkReceived
 from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
 
 from .sanitize import MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
 from .chat import compose_line
+from .terrain_cache import TerrainCache
 from .transport import UdpTransport
 from .world import Vec3, World
 
@@ -64,7 +66,8 @@ class Session3D:
     def __init__(self, host: str, port: int, *, udp_only: bool = False, account: str = "guest",
                  password: str = "", nickname: str = "", version: str = CLIENT_VERSION,
                  clock: Callable[[], float] = time.monotonic, client_factory: Optional[Callable[..., Any]] = None,
-                 on_log: Optional[Callable[[str], None]] = None, login_timeout: float = 15.0) -> None:
+                 on_log: Optional[Callable[[str], None]] = None, login_timeout: float = 15.0,
+                 terrain_cache_dir: Optional[Any] = None) -> None:
         self.host = host
         self.port = port
         self.udp_only = udp_only
@@ -78,6 +81,14 @@ class Session3D:
         self._on_log = on_log
         self.log: List[str] = []
         self.world = World()
+        #: the terrain chunk cache (None: no cache, every chunk is asked for)
+        self.terrain_cache = TerrainCache(terrain_cache_dir)
+        self._cached_chunks: Dict[Tuple[int, int], Any] = {}
+        self.terrain_from_cache = 0            # chunks taken from the cache when the TerrainBlock arrived
+        self.terrain_received = 0              # chunk events the server sent this session
+        self.opened_at = 0.0
+        self.control_after: Optional[float] = None       # seconds from open() to the control object
+        self.terrain_done_after: Optional[float] = None  # ... to all 256 chunks (cache and server together)
         self.client: Any = None
         self.link: Optional[Link3D] = None
         self.transport: Optional[UdpTransport] = None
@@ -130,7 +141,13 @@ class Session3D:
             if not self.udp_only and not self._tcp_login():
                 self.close()
                 return False
-            self.link = Link3D(self.account, nickname=self.nickname, password=self.password)
+            self._cached_chunks = self.terrain_cache.load()
+            if self.terrain_cache.root is not None:
+                self.note("terrain cache: %d chunks on disk, %d files refused" % (
+                    len(self._cached_chunks), self.terrain_cache.discarded))
+            self.opened_at = self.clock()
+            self.link = Link3D(self.account, nickname=self.nickname, password=self.password,
+                               terrain_stamps=self.terrain_cache.request_stamps() if self._cached_chunks else None)
             self.transport = UdpTransport(self.link, self.host, self.udp_port, clock=self.clock)
             self.transport.start()
         except Exception as exc:  # resolution, socket or login errors: release everything, say why
@@ -213,6 +230,7 @@ class Session3D:
                 self._feed_scripts(ev)                  # untrimmed, before the world trims it
             self.world.apply(ev)
             self._note_event(ev)
+        self._apply_terrain_cache()
         self._pump_assets()
         return events
 
@@ -226,8 +244,28 @@ class Session3D:
                 return
             time.sleep(interval)
 
+    def _apply_terrain_cache(self) -> None:
+        """Once the TerrainBlock exists, put the cached chunks in the world (never over one the server already
+        sent: that one is newer). The server sends the rest; the stamps in the request said which."""
+        terrain = self.world.terrain
+        if self._cached_chunks and terrain.present:
+            for (x, y), chunk in self._cached_chunks.items():
+                if (x, y) not in terrain.chunks:
+                    terrain.set_chunk(x, y, chunk)
+                    self.terrain_from_cache += 1
+            self._cached_chunks = {}
+            self.note("terrain cache: %d chunks applied" % self.terrain_from_cache)
+        if self.terrain_done_after is None and terrain.present and terrain.chunk_count >= 256:
+            self.terrain_done_after = self.clock() - self.opened_at
+
     def _note_event(self, ev: Any) -> None:
+        if isinstance(ev, TerrainChunkReceived):
+            self.terrain_received += 1
+            if not ev.corrupt:                      # a corrupt chunk is applied as zeros but never saved
+                self.terrain_cache.store(ev.x, ev.y, ev.chunk)
         if isinstance(ev, ControlObject):
+            if self.control_after is None:
+                self.control_after = self.clock() - self.opened_at
             self.control_seen = True
             self.note("control object: ghost %d (%s)" % (ev.index, clean_text(ev.class_name, 64)))
         elif isinstance(ev, Rejected):

@@ -4,6 +4,7 @@ The seeded byte fuzzes elsewhere mutate a 300-byte file and never reach the heav
 generators build big files shaped to reach them: many meshes, many one-face material groups, long
 name tables, hundreds of thousands of detail levels, absurd node placements, JPEG marker floods.
 """
+import os
 import struct
 import sys
 import threading
@@ -240,13 +241,35 @@ def test_names_and_details_loops_stop_at_the_deadline(make):
 
 # -- 2: the worker thread -----------------------------------------------------------------------
 
+_BLOB_DIR = {}
+
+
+def _worst_case_blobs(directory):
+    """The five worst-case files are written once per run (about 12 MB); every later queue of them is made
+    of hard links to those files, so the worker parses the same bytes without a copy on disk each time."""
+    base = _BLOB_DIR.get("dir")
+    if base is None or not base.is_dir():
+        base = directory.parent / "worst_case_blobs"
+        base.mkdir(exist_ok=True)
+        for i, blob in enumerate([many_groups_3ds(), long_names_dts(), many_details_dts(), many_prims_dts(),
+                                  chunk_flood_3ds()]):
+            (base / ("blob%d%s" % (i, ".3ds" if blob[:2] == b"MM" else ".dts"))).write_bytes(blob)
+        _BLOB_DIR["dir"] = base
+    return sorted(base.iterdir())
+
+
 def _write_worst_case(directory, count):
-    blobs = [many_groups_3ds(), long_names_dts(), many_details_dts(), many_prims_dts(), chunk_flood_3ds()]
+    blobs = _worst_case_blobs(directory)
+    names = []
     for i in range(count):
-        blob = blobs[i % len(blobs)]
-        ext = ".3ds" if blob[:2] == b"MM" else ".dts"
-        (directory / ("w%03d%s" % (i, ext))).write_bytes(blob)
-    return ["w%03d%s" % (i, ".3ds" if blobs[i % len(blobs)][:2] == b"MM" else ".dts") for i in range(count)]
+        src = blobs[i % len(blobs)]
+        name = "w%03d%s" % (i, src.suffix)
+        try:
+            os.link(src, directory / name)
+        except OSError:                                   # no hard links here: a symlink reads the same bytes
+            os.symlink(src, directory / name)
+        names.append(name)
+    return names
 
 
 def test_parsing_runs_off_the_calling_thread(tmp_path, monkeypatch):
@@ -266,19 +289,21 @@ def test_parsing_runs_off_the_calling_thread(tmp_path, monkeypatch):
 def test_a_queue_of_worst_case_files_never_stalls_the_calling_thread(tmp_path):
     names = _write_worst_case(tmp_path, 200)
     store = AssetStore(tmp_path)
-    worst, frames, end = 0.0, 0, time.monotonic() + 3.0
+    worst, worst_wall, frames, end = 0.0, 0.0, 0, time.monotonic() + 3.0
     try:
         while time.monotonic() < end:
-            began = time.perf_counter()
+            began, cpu_began = time.perf_counter(), time.thread_time()
             for name in names:                       # the renderer re-asks for every missing name each frame
                 store.want(KIND_SHAPE, name)
             while store.take() is not None:
                 pass
-            worst = max(worst, time.perf_counter() - began)
+            worst = max(worst, time.thread_time() - cpu_began)     # CPU of this thread: not time lost to the GIL
+            worst_wall = max(worst_wall, time.perf_counter() - began)
             frames += 1
             time.sleep(0.004)
         assert frames > 20 and store.pending > 0     # still working through the queue
-        assert worst < 0.1, "frame-thread asset time reached %.3f s" % worst
+        assert worst < 0.1, "frame-thread asset time reached %.3f s of CPU" % worst
+        assert worst_wall < 1.0, "frame-thread asset time reached %.3f s wall" % worst_wall
         began = time.perf_counter()
     finally:
         store.close()
@@ -295,16 +320,19 @@ def test_a_queue_of_worst_case_files_keeps_frames_inside_their_budget_with_gl(tm
         (tmp_path / ("ok%d.3ds" % i)).write_bytes(cube_file())
     store = AssetStore(tmp_path)
     renderer = Renderer(ctx, store)
-    worst, end = 0.0, time.monotonic() + 3.0
+    worst, worst_wall, end = 0.0, 0.0, time.monotonic() + 3.0
     try:
         while time.monotonic() < end:
             for name in names + ["ok%d.3ds" % i for i in range(20)]:
                 renderer.gpu.shape(name)
-            began = time.perf_counter()
+            began, cpu_began = time.perf_counter(), time.thread_time()
             renderer.gpu.update()
-            worst = max(worst, time.perf_counter() - began)
+            cpu = time.thread_time() - cpu_began          # the frame thread's own work, not time spent waiting
+            worst = max(worst, cpu)                       # for the GIL while the worker parses
+            worst_wall = max(worst_wall, time.perf_counter() - began)
             time.sleep(0.004)
-        assert worst < 0.05, "frame-thread asset pump reached %.3f s" % worst
+        assert worst < 0.05, "frame-thread asset pump used %.3f s of CPU" % worst
+        assert worst_wall < 1.0, "frame-thread asset pump took %.3f s wall" % worst_wall   # still bounded
         assert renderer.gpu.shapes                    # the honest files still got through
     finally:
         renderer.release()

@@ -11,6 +11,7 @@ import time
 from typing import List, Optional
 
 from .session import Session3D
+from .terrain_cache import terrain_cache_dir
 
 #: Offsets of the --walk square, metres, and the time spent at each corner.
 WALK_SQUARE = ((2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0))
@@ -24,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--udp-only", action="store_true", help="link to host:port by UDP only (no TCP login)")
     p.add_argument("--seconds", type=float, default=20.0, help="how long to stay linked (default 20)")
+    p.add_argument("--no-terrain-cache", action="store_true", help="ask for every terrain chunk; keep no cache")
     p.add_argument("--walk", action="store_true", help="walk the own object in a small square")
     p.add_argument("--account", default=None)
     p.add_argument("--password", default=None)
@@ -62,6 +64,10 @@ def report(session: Session3D) -> str:
               "login step: %d, link: %s, sun: %s, sky: %s, water: %d" % (
                   w.login_step, session.link_state.value if session.link_state else "-",
                   w.sun is not None, w.sky is not None, len(w.water)),
+              "terrain: %d chunks from the cache, %d sent by the server; control object after %s s, all 256 after %s s" % (
+                  session.terrain_from_cache, session.terrain_received,
+                  "-" if session.control_after is None else "%.2f" % session.control_after,
+                  "-" if session.terrain_done_after is None else "%.2f" % session.terrain_done_after),
               "assets wanted/requested: %d/%d" % (len(session.assets_wanted), len(session.assets_requested)),
               "stats: %s" % session.stats()]
     return "\n".join(lines)
@@ -71,7 +77,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     account, password = _credentials(args)
     session = Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
-                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True))
+                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True),
+                        terrain_cache_dir=None if args.no_terrain_cache else terrain_cache_dir(args.host, args.port))
     t0 = time.monotonic()
     if not session.open():
         print("open failed: %s" % session.failure)

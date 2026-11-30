@@ -41,7 +41,8 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .controls import InputState, script_input
-from .demo import DEMOS, DemoScript
+from .terrain_cache import terrain_cache_dir
+from .demo import DEMOS, DemoScript, DemoStats
 from .gamepad import PAD_HINTS, GamepadMapper, GamepadSelector, merge_into
 from .play import Frame, Play
 from .sanitize import clean_text
@@ -129,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--camera", metavar="x,y,z,yaw,pitch", help="start (and, offscreen, stay) at a free camera")
     p.add_argument("--timeout", type=float, default=30.0, help="how long to wait for the control object")
     p.add_argument("--no-hud", action="store_true")
+    p.add_argument("--no-terrain-cache", action="store_true", help="ask for every terrain chunk; keep no cache")
     p.add_argument("--assets", metavar="DIR", help="directory to load shapes and textures from "
                    "(default: the session's download cache for this host and port)")
     p.add_argument("--no-gamepad", action="store_true", help="ignore game controllers")
@@ -437,12 +439,14 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
             session.step()
             time.sleep(0.01)
         play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None)
-        fixed = bool(args.camera) and not args.demo
+        fixed = bool(args.camera) and (not args.demo or args.demo == "gui-click")   # gui-click stands still
         pad_offset = (0.0, 0.0)
         script_fit_at = -1e9
         frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
         settle_until = 0.0
         shots, drawn, last = 0, 0, time.monotonic()
+        ui = WindowScriptUI(session, args) if session.scripts is not None else None   # the same overlay as the window
+        demo_stats = DemoStats()
         frame = Frame()
         demo_end = time.monotonic() + args.demo_seconds + 30.0     # the hard stop if the control object never comes
         while True:
@@ -461,8 +465,15 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                     extra -= 1
             if not session.finished:
                 session.step()
+            t_script = time.perf_counter()
             out, pad_offset = step_scripts(guard, session, play, now, dt, play.demo_script_keys(now), pad_offset, size)
+            script_s = time.perf_counter() - t_script
             frame = guard.call("simulation", play.tick, (dt, now, out), frame)
+            if args.demo and frame.controlled:
+                ov = session.scripts.overrides.objects.get(frame.own_index) if session.scripts is not None else None
+                placed = session.world.own_position
+                demo_stats.frame(now, script_s, placed, ov.position if ov is not None and ov.position is not None
+                                 else placed)
             if frame.controlled:
                 apply_frame(camera, frame, fixed)
                 if frame.scripted and now - script_fit_at >= AUTO_VIEW_REFRESH_S:
@@ -471,6 +482,13 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
             else:
                 auto.update(session, camera, now)
                 drive_free_camera(camera, play.input, dt)
+            if ui is not None:
+                if play.demo is not None and play.demo.mode == "gui-click" and play.demo_started is not None:
+                    if play.demo.click_due(now - play.demo_started):
+                        centre = ui.first_button_centre()
+                        print("gui-click: %s" % ("no button to click" if centre is None else
+                                                 "clicked at %s (consumed %s)" % (centre, ui.click(centre))), flush=True)
+                guard.run("overlay", ui.update_overlay, renderer, size)
             guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
             guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
@@ -490,6 +508,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         if args.demo:
             print("demo %s done: %d frames, chat sent %r, own %s" % (args.demo, drawn, play.chat_sent,
                                                                     session.world.own_position), flush=True)
+            print("demo stats: %s" % demo_stats.summary(), flush=True)
         if renderer.shader_cache is not None:
             print("%s; refusals: %s" % (renderer.shader_status, "; ".join(
                 str(r) for r in list(renderer.shader_cache.refusals.values())[:6]) or "none"), flush=True)
@@ -501,6 +520,10 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
             args.screenshot or "-", size[0], size[1], session.world.terrain.chunk_count, renderer.triangles,
             renderer.objects_drawn, renderer.labels_drawn), flush=True)
+        print("terrain: %d chunks from the cache, %d sent by the server; control object after %s s, all 256 after %s s" % (
+            session.terrain_from_cache, session.terrain_received,
+            "-" if session.control_after is None else "%.2f" % session.control_after,
+            "-" if session.terrain_done_after is None else "%.2f" % session.terrain_done_after), flush=True)
         print("assets: shapes %d loaded %d failed, images %d loaded %d failed; shapes drawn %d" % (
             store.shapes_loaded, store.shapes_failed, store.images_loaded, store.images_failed, renderer.shapes_drawn),
             flush=True)
@@ -574,14 +597,30 @@ class WindowScriptUI:
 
     def gui_mouse_button(self, window, button: int, action: int) -> bool:
         import glfw
-        pos = self._fb_pos(window, *glfw.get_cursor_pos(window))
-        return self._send(self.gi.mouse_button_event(button, action, pos))
+        return self.press(button, action, self._fb_pos(window, *glfw.get_cursor_pos(window)))
 
     def gui_motion(self, window, x: float, y: float) -> bool:
-        pos = self._fb_pos(window, x, y)
+        return self.move(self._fb_pos(window, x, y))
+
+    def press(self, button: int, action: int, pos: Tuple[float, float]) -> bool:
+        """A mouse button event at overlay pixel ``pos`` (glfw button and action numbers)."""
+        return self._send(self.gi.mouse_button_event(button, action, pos))
+
+    def move(self, pos: Tuple[float, float]) -> bool:
         rel = (pos[0] - self._last_pos[0], pos[1] - self._last_pos[1])
         self._last_pos = pos
         return self._send(self.gi.mouse_motion_event(pos, rel))
+
+    def click(self, pos: Tuple[float, float]) -> bool:
+        """Move to ``pos``, press and release the left button: what the window's mouse callbacks produce."""
+        self.move(pos)
+        consumed = self.press(0, self.gi.PRESS, pos)
+        return self.press(0, self.gi.RELEASE, pos) or consumed
+
+    def first_button_centre(self) -> Optional[Tuple[int, int]]:
+        """Overlay pixel at the centre of the first visible button of the first visible GUI root, else None."""
+        gui = self._state()[0]
+        return first_button_centre(gui) if gui is not None else None
 
     def update_overlay(self, renderer, size: Tuple[int, int]) -> None:
         """Redraw the overlay when something asked for it and hand the frame to the renderer; when nothing is
@@ -595,6 +634,29 @@ class WindowScriptUI:
         frame = self.overlay.update(gui_visible or layers, gui if gui_visible else None,
                                     self.drawer if layers else None, stores, self.fonts)
         renderer.update_overlay(frame, (self.overlay.width, self.overlay.height))
+
+
+def first_button_centre(gui: Any) -> Optional[Tuple[int, int]]:
+    """Centre (canvas pixels) of the first visible button found walking the GUI roots in order, depth first."""
+    from pyreborn.game.gs2_gui.basic_controls import GuiButtonBaseCtrl
+
+    def walk(node, depth=0):
+        if depth > 32 or not getattr(node, "visible", False):
+            return None
+        if isinstance(node, GuiButtonBaseCtrl):
+            r = node.rect()
+            return (r.centerx, r.centery) if r.width > 0 and r.height > 0 else None
+        for child in list(node.children)[:256]:
+            hit = walk(child, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+
+    for root in list(getattr(gui, "roots", None) or [])[:64]:
+        hit = walk(root)
+        if hit is not None:
+            return hit
+    return None
 
 
 def run_window(args: argparse.Namespace, session: Session3D) -> int:
@@ -844,7 +906,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     from .bot import _credentials
     account, password = _credentials(args)
     session = Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
-                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True))
+                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True),
+                        terrain_cache_dir=None if args.no_terrain_cache else terrain_cache_dir(args.host, args.port))
     if not session.open():
         print("open failed: %s" % session.failure, flush=True)
         return 1

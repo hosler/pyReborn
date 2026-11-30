@@ -8,18 +8,24 @@ the entry submits it.
 VK codes) the server's scripts see, through the same path the keyboard takes while scripts drive the control
 object. It holds "up" (walk ahead), then "up" with "right" (the walker turns right and keeps walking), then
 "up" again. The demo clock starts when scripts first drive the control object.
+
+``gui-click`` (offscreen only) stands still, then once clicks the first button of the first visible script
+window through the same input path the window client's mouse uses (:meth:`WindowScriptUI.click`).
 """
 from __future__ import annotations
 
-from typing import FrozenSet, Optional
+import statistics
+from typing import FrozenSet, List, Optional, Tuple
 
 from .controls import VK_RIGHT, VK_UP, InputState
 
-DEMOS = ("walk", "orbit", "chat", "script-walk")
+DEMOS = ("walk", "orbit", "chat", "script-walk", "gui-click")
 SCRIPT_DEMOS = ("script-walk",)
 #: script-walk: share of the demo spent walking ahead, then turning while walking; the rest walks ahead again.
 SCRIPT_WALK_AHEAD = 0.45
 SCRIPT_WALK_TURN = 0.75
+#: gui-click: the share of the demo at which the first button of the first script window is clicked.
+GUI_CLICK_AT = 0.55
 DEFAULT_SECONDS = 8.0
 WALK_TURN = 0.35            # of the turn-key rate: a wide circle
 ORBIT_TURN = 0.8
@@ -35,6 +41,7 @@ class DemoScript:
         self.mode = mode
         self.seconds = max(float(seconds), 0.5)
         self._done_steps = set()
+        self._clicked = False
 
     def finished(self, t: float) -> bool:
         return t >= self.seconds
@@ -53,10 +60,20 @@ class DemoScript:
             return frozenset((VK_UP, VK_RIGHT))
         return frozenset((VK_UP,))
 
+    def click_due(self, t: Optional[float]) -> bool:
+        """gui-click: True once, the first time ``t`` is past the click moment."""
+        if self.mode != "gui-click" or self._clicked or t is None or t < self.seconds * GUI_CLICK_AT:
+            return False
+        self._clicked = True
+        return True
+
     def drive(self, inp: InputState, t: float) -> Optional[str]:
         """Apply the script at demo time ``t``; returns a submitted chat line, else None."""
         if self.finished(t) or self.through_scripts:
             inp.release_all()
+            return None
+        if self.mode == "gui-click":
+            inp.release_all()                        # stand still; the click goes through the GUI's own input
             return None
         if self.mode == "walk":
             f = t / self.seconds
@@ -90,3 +107,35 @@ class DemoScript:
             else:
                 return inp.chat.submit()
         return None
+
+
+class DemoStats:
+    """What a demo run produced, for the end-of-run line: script time per frame and distinct positions of the
+    own object (as the server last placed it, and as drawn: the scripts' override when one is set)."""
+
+    def __init__(self) -> None:
+        self.script_ms: List[float] = []
+        self._placed: set = set()
+        self._drawn: set = set()
+        self.first_t: Optional[float] = None
+        self.last_t: float = 0.0
+
+    def frame(self, t: float, script_seconds: float, placed: Optional[Tuple[float, ...]],
+              drawn: Optional[Tuple[float, ...]]) -> None:
+        if self.first_t is None:
+            self.first_t = t
+        self.last_t = t
+        self.script_ms.append(script_seconds * 1000.0)
+        if placed is not None:
+            self._placed.add(tuple(round(float(v), 4) for v in placed))
+        if drawn is not None:
+            self._drawn.add(tuple(round(float(v), 4) for v in drawn))
+
+    def summary(self) -> str:
+        span = max(self.last_t - (self.first_t or 0.0), 1e-6)
+        if not self.script_ms:
+            return "no frames"
+        return ("%d frames over %.1f s; script ms/frame median %.2f max %.2f; distinct own positions "
+                "placed %d (%.1f/s), drawn %d (%.1f/s)" % (
+                    len(self.script_ms), span, statistics.median(self.script_ms), max(self.script_ms),
+                    len(self._placed), len(self._placed) / span, len(self._drawn), len(self._drawn) / span))
