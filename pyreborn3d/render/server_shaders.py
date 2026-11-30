@@ -12,17 +12,26 @@ object keeps the client's own shading.
 API (all of it is safe to call from the frame loop: nothing here raises)
 -----------------------------------------------------------------------
 ``translate_pair(vertex_source, pixel_source) -> Translation | Refusal``
-    Pure Python, no GL: validate both stages and produce the two core-profile sources.
+    Pure Python, no GL: validate both stages and produce the two core-profile sources. One stage may be
+    missing (empty or None): the client's default stands in for it, as the real client's old pipeline ran a
+    lone vertex shader with fixed-function texturing (texture unit 0 times the colour) and a lone pixel
+    shader after fixed-function transform (``DEFAULT_PIXEL_*``, ``_default_vertex_source``). There is no
+    default fog: the scripts bake their own into their pixel shaders.
+``stage_metrics(stage, source) -> StageMetrics | Refusal``
+    The static costs of one stage (work, compile size, nodes, largest expression), or why it is refused.
 ``compile_pair(vertex_source, pixel_source, ctx) -> ServerProgram | Refusal``
     ``translate_pair`` and then one compile and link with moderngl, timed. A pair whose compile
     and link take longer than ``COMPILE_TIME_MAX_S`` is released and refused.
 ``ShaderCache(ctx)``
-    ``get(vertex_source, pixel_source) -> ServerProgram | Refusal | None`` keyed by the SHA-256
-    of the pair. ``None`` means "not compiled yet" (at most ``COMPILES_PER_FRAME`` compiles
-    happen between two ``begin_frame()`` calls): draw the fallback this frame. Programs are kept
-    in a bounded LRU (``CACHE_PROGRAMS``; GL objects are released on eviction), refusals in a
-    bounded memo (``CACHE_REFUSALS``) so a refused or slow pair is never compiled again.
-    ``stats`` counts refusals by reason class. ``release()`` frees everything.
+    ``get(vertex_source, pixel_source)`` keyed by the SHA-256 of the pair, ``get_keyed(key, ...)`` by the
+    caller's key, both ``-> ServerProgram | Refusal | None``. ``None`` means "not compiled yet" (at most
+    ``COMPILES_PER_FRAME`` compiles between two ``begin_frame()`` calls and ``COMPILES_PER_SECOND``, for every
+    entry point together): draw the fallback this frame. Programs are kept in a bounded LRU
+    (``CACHE_PROGRAMS``; GL objects are released at the next ``begin_frame()`` after eviction), refusals in a
+    bounded memo (``CACHE_REFUSALS``) so a refused or slow text is never compiled again. The session budget:
+    ``SESSION_SLOW_MAX`` slow pairs, or more than ``SESSION_COMPILE_SECONDS_MAX`` of driver time inside any
+    ``SESSION_COMPILE_WINDOW_S``, turns server shading off for the session (``disabled``, one log line, the
+    renderer's HUD line says so). ``stats`` counts refusals by reason class. ``release()`` frees everything.
 ``ServerProgram.draw_part(part, state, texture=None, texture2=None, mode=TRIANGLES) -> bool``
     Draw one mesh part: ``part`` has ``vbo`` (interleaved ``3f position, 3f normal, 2f uv``, the
     :class:`pyreborn3d.render.gpu_assets.ShapePart` layout), ``ibo`` (uint32 indices) and
@@ -83,8 +92,14 @@ The accepted subset (everything else is refused, before the driver sees any text
   at most ``LOOP_ITERATIONS_MAX`` iterations (counted by running the header), the loop variable
   never written in the body. No ``while``, ``do``, ``switch``, ``goto``. At most
   ``STATEMENTS_MAX`` statements, block nesting ``BLOCK_DEPTH_MAX``, expression nesting
-  ``EXPR_DEPTH_MAX``, and a static work bound ``WORK_MAX`` (statements weighted by loop counts,
-  calls inlined) so a chain of functions that call each other twice cannot explode.
+  ``EXPR_DEPTH_MAX``.
+* Names: declared before use, by scope (a global after the function that reads it, a local of
+  another function or of a closed block, a redeclaration in one scope are refused); functions
+  declared (prototype or definition) before their first call; no name starting with ``_`` or
+  holding ``__`` (``s__x`` is reserved in GLSL).
+* Global initialisers: no function calls, built-in or user (they would run per invocation
+  without being charged to any function); constructors, names and operators only.
+* Cost (below): the runtime work of one invocation and the compile size, both static.
 * Expressions: literals (decimal, octal or hex int; float with optional ``f``), names, calls of
   built-in functions on an allowlist, type constructors, ``[]``, swizzles (``xyzw``, ``rgba``,
   ``stpq``), ``.length()``, ``+ - * /``, comparisons, ``&& || ^^ !``, ``?:``, ``= += -= *= /=``,
@@ -96,15 +111,59 @@ The accepted subset (everything else is refused, before the driver sees any text
   (fragment). Any other ``gl_`` name (``gl_FragDepth``, ``gl_LightSource``, ``gl_FrontMaterial``,
   ``gl_Fog``, ``gl_TextureMatrix``, ...) is refused by name; the captured shaders use none of the
   light or material state, so it is not mapped.
+
+The cost model (the validator's static bounds, so no source can stall the driver or the GPU)
+---------------------------------------------------------------------------------------------
+Every expression node is typed (only as far as the costs need) and charged, times the product of
+the counts of the loops around it, to its function; a call adds the callee's inlined totals, a
+global initialiser is charged to main. Units of WORK: one scalar ``+ - *`` per component of the
+wider operand; ``/`` ``COST_DIVIDE``; a matrix-matrix product its multiply-adds (mat4 * mat4: 64),
+matrix-vector 16; constructors one per component of the result; built-ins ``_BUILTIN_COST`` per
+component (sin/cos/exp/sqrt 8, pow 16, tan/asin/acos 20, atan 32, normalize 3 + 10, dFdx 3, ...);
+a texture lookup ``COST_TEXTURE`` (448); a statement 1, a loop header ``COST_LOOP`` per iteration.
+COMPILE SIZE: one per node plus work / ``SIZE_PER_WORK``, plus ``_COMPILE_EXTRA`` per component of
+atan/asin/acos, a matrix-matrix product's multiply-adds / 2, and ``SIZE_PER_BRANCH`` per ``if``,
+times the loop counts (the drivers unroll literal loops), calls inlined, over every function.
+
+Caps: ``WORK_MAX_PIXEL`` 8000 and ``WORK_MAX_VERTEX`` 64000 per invocation, ``UNROLLED_MAX`` 1500,
+``NODES_MAX`` 1024 nodes per stage, ``EXPR_NODES_MAX`` 256 per expression. Calibrated 2026-11-29 on
+an RTX 4080 Laptop GPU (NVIDIA 595.104, EGL) and the Iris Xe iGPU (Mesa 26.1.8, EGL), shader disk
+caches off, a 1024x1024 random texture, a full 1280x720 quad. Draw cost per work unit (ps per
+pixel): ALU and built-ins 0.03-0.2 on NVIDIA, 0.15-0.8 on Intel after weighting; random-access
+texture lookups 0.49 and 4.2 at weight 64 before the weight went to 448. Compile cost per size
+unit: 3-25 us (textures, statements, sin, matrix products), 60 us for a vec4 atan before its extra
+weight, Intel 1.3 ms per ``if`` before its weight. The worst ACCEPTED shader of each family in the
+tests (``WORST_FAMILIES``, largest n the validator accepts, both stages):
+
+=========================  ==============  =================  ==============  =================
+family (worst n)           NVIDIA compile  NVIDIA draw 720p   Intel compile   Intel draw 720p
+=========================  ==============  =================  ==============  =================
+matrix statements (16)     26.7 ms (vs)    0.06 ms            11.8 ms         0.54 ms
+branches (20)              16.2 ms         0.10 ms            25.4 ms         0.89 ms
+statements (101)           17.8 ms         0.19 ms            11.6 ms         0.84 ms
+inverse trig (2-5)         15.8 ms         0.08 ms             9.0 ms         0.92 ms
+matrix flat (30)           14.4 ms         0.07 ms             9.2 ms         0.72 ms
+mixed ALU loop (5)         10.7 ms         0.25 ms             7.9 ms         2.36 ms
+transcendental loop (10)    9.9 ms         0.46 ms            10.2 ms         2.53 ms
+texture flat (17)           5.9 ms         0.65 ms             6.0 ms         5.40 ms
+texture loop (2)            4.0 ms         0.59 ms             4.4 ms         4.83 ms
+=========================  ==============  =================  ==============  =================
+
+So every accepted pair compiles in under 50 ms and the worst accepted pixel stage draws a 720p quad
+in under 2 ms (NVIDIA) and 8 ms (Intel). The six captured pairs of the hosted server use at most
+work 731, size 278, 115 nodes and a 26-node expression, and compile in 3-8 ms.
 """
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+_log = logging.getLogger(__name__)
 
 # -- limits ----------------------------------------------------------------------------------------
 SOURCE_MAX = 32 * 1024          # bytes per stage (scene_overrides.SHADER_TEXT_MAX, enforced again)
@@ -117,18 +176,37 @@ GLOBALS_MAX = 64
 EXPR_DEPTH_MAX = 24
 BLOCK_DEPTH_MAX = 16
 LOOP_ITERATIONS_MAX = 64
-WORK_MAX = 20000
 ARRAY_SIZE_MAX = 64
 VARYINGS_MAX = 8
 UNIFORMS_MAX = 16
 TEXCOORD_SETS = 4
-COMPILE_TIME_MAX_S = 0.25
+
+# Static cost bounds, checked before any text reaches the driver (calibration table in the module docstring).
+#: Runtime work of one invocation (one vertex, one fragment), in the cost units of ``_BUILTIN_COST`` and friends:
+#: every operation weighted by its kind and operand size, times its enclosing loop counts, calls inlined.
+WORK_MAX_VERTEX = 64000
+WORK_MAX_PIXEL = 8000
+#: Compile size: expression nodes times their enclosing loop counts, calls inlined (what the driver's
+#: compiler sees after it unrolls the literal loops and inlines every call), summed over every function.
+UNROLLED_MAX = 1500
+#: Expression nodes in one stage, counted once each (no loop multiplier).
+NODES_MAX = 1024
+#: Nodes of one full expression.
+EXPR_NODES_MAX = 256
+
+COMPILE_TIME_MAX_S = 0.1
 CACHE_PROGRAMS = 32
 CACHE_REFUSALS = 512
 COMPILES_PER_FRAME = 1
 COMPILES_PER_SECOND = 8
 DRAW_FAILURES_MAX = 3
 REASON_MAX = 160
+#: The session budget: this many pairs over ``COMPILE_TIME_MAX_S``, or more than
+#: ``SESSION_COMPILE_SECONDS_MAX`` of compiling inside any ``SESSION_COMPILE_WINDOW_S``, and the cache turns server
+#: shading off for the rest of the session.
+SESSION_SLOW_MAX = 3
+SESSION_COMPILE_WINDOW_S = 10.0
+SESSION_COMPILE_SECONDS_MAX = 1.0
 
 GL_TRIANGLES = 4                 # moderngl.TRIANGLES, without importing moderngl here
 
@@ -143,11 +221,13 @@ TEXTURE_UNITS = {"tex": 0, "tex2": 1}
 
 @dataclass(frozen=True)
 class Refusal:
-    """Why a pair is not used. ``kind`` is a short class for counting, ``reason`` the detail."""
+    """Why a pair is not used. ``kind`` is a short class for counting, ``reason`` the detail.
+    ``seconds`` is the driver time it cost (0 when the validator refused it)."""
 
     kind: str
     reason: str
     stage: str = ""
+    seconds: float = 0.0
 
     def __str__(self) -> str:
         where = (self.stage + ": ") if self.stage else ""
@@ -166,6 +246,17 @@ class Translation:
     vertex: str
     pixel: str
     uses: Set[str] = field(default_factory=set)       # rb_ names the program may read
+
+
+@dataclass(frozen=True)
+class StageMetrics:
+    """The static costs of one validated stage (see :func:`stage_metrics`)."""
+
+    stage: str
+    work: int          # runtime work of one invocation
+    size: int          # compile size: nodes times loop counts, calls inlined
+    nodes: int         # expression nodes, each counted once
+    largest_expression: int
 
 
 # -- tokeniser -------------------------------------------------------------------------------------
@@ -302,6 +393,40 @@ BUILTIN_FUNCTIONS = {
 _TEXTURE_FUNCTIONS = {"texture2D": "texture", "texture2DProj": "textureProj",
                       "texture2DLod": "textureLod"}
 
+# -- cost model (units: one scalar add; the calibration table is in the module docstring) ----------------------
+#: Built-in functions: (cost per component, fixed cost). The component count is the largest of the arguments'
+#: and the result's, so ``sin(vec4)`` costs four ``sin(float)`` and ``outerProduct(vec4, vec4)`` sixteen.
+_BUILTIN_COST: Dict[str, Tuple[int, int]] = {
+    "radians": (1, 0), "degrees": (1, 0),
+    "sin": (8, 0), "cos": (8, 0), "tan": (20, 0), "asin": (20, 0), "acos": (20, 0), "atan": (32, 0),
+    "pow": (16, 0), "exp": (8, 0), "log": (8, 0), "exp2": (8, 0), "log2": (8, 0),
+    "sqrt": (8, 0), "inversesqrt": (8, 0),
+    "abs": (1, 0), "sign": (1, 0), "floor": (1, 0), "ceil": (1, 0), "fract": (1, 0), "mod": (6, 0),
+    "min": (1, 0), "max": (1, 0), "clamp": (2, 0), "mix": (3, 0), "step": (1, 0), "smoothstep": (8, 0),
+    "length": (2, 8), "distance": (3, 8), "dot": (1, 0), "cross": (0, 6), "normalize": (3, 10),
+    "faceforward": (2, 0), "reflect": (3, 0), "refract": (4, 16),
+    "matrixCompMult": (1, 0), "outerProduct": (1, 0), "transpose": (1, 0),
+    "lessThan": (1, 0), "lessThanEqual": (1, 0), "greaterThan": (1, 0), "greaterThanEqual": (1, 0),
+    "equal": (1, 0), "notEqual": (1, 0), "any": (1, 0), "all": (1, 0), "not": (1, 0),
+    "dFdx": (3, 0), "dFdy": (3, 0), "fwidth": (6, 0),
+}
+COST_TEXTURE = 448      # one texture lookup, whatever the texture (dependent reads miss the cache)
+COST_FTRANSFORM = 16    # a mat4 times a vec4
+COST_CALL = 2           # a user call, on top of the callee's own work (inlined)
+COST_LOOP = 2           # one iteration of a loop header (compare, increment)
+COST_DIVIDE = 4         # per component; + - * cost 1 per component of the wider operand
+COST_SELECT = 2         # ?: per component
+#: Extra compile size per component of the built-ins the NVIDIA compiler expands slowly (about 2 ms for one
+#: scalar atan, against well under 0.1 ms for a sin).
+_COMPILE_EXTRA = {"atan": 128, "asin": 128, "acos": 128}
+#: Compile size of a node: 1, plus its work over this (a built-in the driver expands inline, a matrix
+#: product, a texture lookup compile to many instructions).
+SIZE_PER_WORK = 8
+#: A matrix-matrix product adds its multiply-adds over this to the compile size (mat4 * mat4: 32).
+SIZE_PER_MATRIX_PRODUCT = 2
+#: Compile size of one ``if`` (Mesa's compiler takes about 1.3 ms per branch on the Intel iGPU).
+SIZE_PER_BRANCH = 48
+
 #: gl_ names: name -> {stage: (replacement, rb names used, writable)}.
 _GL_NAMES: Dict[str, Dict[str, Tuple[str, Tuple[str, ...]]]] = {
     "gl_Vertex": {VERTEX: ("rb_Vertex", ("rb_Vertex",))},
@@ -321,6 +446,14 @@ _GL_NAMES: Dict[str, Dict[str, Tuple[str, Tuple[str, ...]]]] = {
        for n in ("gl_ModelViewMatrix", "gl_ProjectionMatrix", "gl_ModelViewProjectionMatrix",
                  "gl_ModelViewMatrixInverse", "gl_NormalMatrix")},
 }
+#: The GLSL type of each gl_ name (gl_TexCoord and gl_FragData: of one element).
+_GL_TYPES = {
+    "gl_Vertex": "vec4", "gl_Normal": "vec3", "gl_MultiTexCoord0": "vec4", "gl_Position": "vec4",
+    "gl_PointSize": "float", "gl_FrontColor": "vec4", "gl_Color": "vec4", "gl_TexCoord": "vec4",
+    "gl_FragColor": "vec4", "gl_FragData": "vec4", "gl_FragCoord": "vec4", "gl_FrontFacing": "bool",
+    "gl_PointCoord": "vec2", "gl_ModelViewMatrix": "mat4", "gl_ProjectionMatrix": "mat4",
+    "gl_ModelViewProjectionMatrix": "mat4", "gl_ModelViewMatrixInverse": "mat4", "gl_NormalMatrix": "mat3",
+}
 
 _MATRIX_UNIFORMS = {"rb_ModelViewMatrix": "mat4", "rb_ProjectionMatrix": "mat4",
                     "rb_ModelViewProjectionMatrix": "mat4", "rb_ModelViewMatrixInverse": "mat4",
@@ -334,14 +467,120 @@ _SWIZZLE_RE = re.compile(r"^(?:[xyzw]{1,4}|[rgba]{1,4}|[stpq]{1,4})$")
 _RELOPS = {"<", "<=", ">", ">=", "!="}
 
 
+# -- types (only as far as the cost model needs them) ----------------------------------------------------------
+
+def _dims(t: Optional[str]) -> Tuple[str, int, int]:
+    """(scalar kind, columns, rows) of a type; arrays by their element. Unknown counts as a vec4."""
+    if not t:
+        return "float", 1, 4
+    t = t.split("[", 1)[0]
+    if t in ("float", "int", "bool"):
+        return t, 1, 1
+    if t.startswith(("vec", "ivec", "bvec")):
+        kind = {"v": "float", "i": "int", "b": "bool"}[t[0]]
+        return kind, 1, int(t[-1])
+    if t.startswith("mat"):
+        if "x" in t:
+            return "float", int(t[3]), int(t[5])
+        return "float", int(t[3]), int(t[3])
+    return "float", 1, 1
+
+
+def _make_type(kind: str, cols: int, rows: int) -> str:
+    if cols > 1:
+        return "mat%d" % cols if cols == rows else "mat%dx%d" % (cols, rows)
+    if rows == 1:
+        return kind
+    return {"float": "vec", "int": "ivec", "bool": "bvec"}[kind] + str(rows)
+
+
+def _components(t: Optional[str]) -> int:
+    _, cols, rows = _dims(t)
+    return cols * rows
+
+
+def _wider(a: Optional[str], b: Optional[str]) -> Optional[str]:
+    return b if _components(b) > _components(a) else a
+
+
+def _arith(op: str, a: Optional[str], b: Optional[str]) -> Tuple[Optional[str], int, int]:
+    """Result type, cost and extra compile size of ``a op b`` for ``+ - * /``: matrix products by their
+    multiply-adds (a matrix-matrix product also compiles slowly: ``SIZE_PER_MATRIX_PRODUCT``)."""
+    ka, ca, ra = _dims(a)
+    kb, cb, rb = _dims(b)
+    if op == "*":
+        if ca > 1 and cb > 1:                         # mat * mat: (ca x ra) * (cb x rb), ca == rb
+            return _make_type("float", cb, ra), ca * ra * cb, ca * ra * cb // SIZE_PER_MATRIX_PRODUCT
+        if ca > 1 and cb == 1 and rb > 1:             # mat * vec
+            return _make_type("float", 1, ra), ca * ra, 0
+        if ca == 1 and ra > 1 and cb > 1:             # vec * mat
+            return _make_type("float", 1, cb), cb * rb, 0
+    wide = _wider(a, b)
+    return wide, _components(wide) * (COST_DIVIDE if op == "/" else 1), 0
+
+
+def _index_type(t: Optional[str]) -> Optional[str]:
+    if t and t.endswith("]"):
+        return t.split("[", 1)[0]
+    kind, cols, rows = _dims(t)
+    if cols > 1:
+        return _make_type("float", 1, rows)
+    return kind
+
+
+def _builtin_result(word: str, args: List[Optional[str]]) -> Optional[str]:
+    first = args[0] if args else "float"
+    widest = first
+    for a in args[1:]:
+        widest = _wider(widest, a)
+    if word in ("length", "distance", "dot"):
+        return "float"
+    if word == "cross":
+        return "vec3"
+    if word in ("any", "all"):
+        return "bool"
+    if word in ("lessThan", "lessThanEqual", "greaterThan", "greaterThanEqual", "equal", "notEqual"):
+        return _make_type("bool", 1, _dims(first)[2])
+    if word == "outerProduct" and len(args) == 2:
+        return _make_type("float", _components(args[1]), _components(args[0]))
+    if word == "transpose":
+        _, cols, rows = _dims(first)
+        return _make_type("float", rows, cols)
+    if word in ("step", "smoothstep") and args:
+        return args[-1]
+    if word in ("not", "matrixCompMult", "normalize", "faceforward", "reflect", "refract"):
+        return first
+    return widest
+
+
+def _builtin_cost(word: str, args: List[Optional[str]], result: Optional[str]) -> int:
+    per, fixed = _BUILTIN_COST[word]
+    size = max([_components(a) for a in args] + [_components(result)])
+    return per * size + fixed
+
+
+def _literal_type(text: str) -> str:
+    if text[:2] in ("0x", "0X"):
+        return "int"
+    return "float" if any(ch in text for ch in ".eEfF") else "int"
+
+
 # -- parser and validator --------------------------------------------------------------------------
 
 @dataclass
 class _Function:
     name: str
-    base: int = 0
+    ret: str = "void"
+    work: int = 0                                   # own work, loop counts applied, callees not included
+    size: int = 0                                   # own compile size, loop counts applied
     calls: List[Tuple[str, int]] = field(default_factory=list)     # (callee, loop multiplier)
     defined: bool = False
+
+
+@dataclass(frozen=True)
+class _Sym:
+    type: str
+    array: int = 0
 
 
 @dataclass
@@ -354,7 +593,11 @@ class _StageInfo:
     names: Set[str] = field(default_factory=set)        # user-declared names
     uses: Set[str] = field(default_factory=set)         # rb_ names read or written
     texcoord_sets: int = 0
+    writes_front_color: bool = False
     work: int = 0
+    size: int = 0
+    nodes: int = 0
+    largest_expression: int = 0
 
 
 class _Parser:
@@ -368,8 +611,12 @@ class _Parser:
         self.depth = 0
         self.mult = 1
         self.fn: Optional[_Function] = None
-        self.referenced: List[str] = []     # user names referenced (checked after the parse)
-        self.called: List[str] = []
+        self.prologue = _Function("(global initialisers)", defined=True)   # runs before main, per invocation
+        self.global_syms: Dict[str, _Sym] = {}
+        self.scopes: List[Dict[str, _Sym]] = []          # the current function's scopes, innermost last
+        self.in_global_init = False
+        self.expr_nodes = 0
+        self.work_max = WORK_MAX_PIXEL if stage == PIXEL else WORK_MAX_VERTEX
 
     # token helpers
     def peek(self, k: int = 0) -> _Tok:
@@ -398,8 +645,29 @@ class _Parser:
         if t.kind == "op" and t.text in _REFUSED_OPS:
             raise _Refuse("construct", "operator %r is not supported" % t.text)
 
-    # names
-    def declare(self, name: _Tok, what: str) -> None:
+    # cost
+    def charge(self, work: int, nodes: int = 1, size: int = 0) -> None:
+        """Charge one node of ``work`` (times the loop counts around it) to the function being parsed;
+        ``size`` is compile size beyond the node's own."""
+        fn = self.fn if self.fn is not None else self.prologue
+        fn.work += work * self.mult
+        fn.size += (nodes + size + work // SIZE_PER_WORK) * self.mult
+        if fn.work > self.work_max:
+            raise _Refuse("work", "static work over %d per %s invocation" % (self.work_max, self.stage))
+        if fn.size > UNROLLED_MAX:
+            raise _Refuse("complexity", "unrolled size over %d (loops times expression nodes)" % UNROLLED_MAX)
+        if nodes:
+            self.info.nodes += nodes
+            if self.info.nodes > NODES_MAX:
+                raise _Refuse("complexity", "more than %d expression nodes" % NODES_MAX)
+            self.expr_nodes += nodes
+            if self.expr_nodes > self.info.largest_expression:
+                self.info.largest_expression = self.expr_nodes
+                if self.expr_nodes > EXPR_NODES_MAX:
+                    raise _Refuse("complexity", "one expression has more than %d nodes" % EXPR_NODES_MAX)
+
+    # names and scopes
+    def declare(self, name: _Tok, what: str, type_name: str = "", array: int = 0) -> None:
         text = name.text
         if name.kind != "id":
             raise _Refuse("syntax", "expected a name for the %s, got %r" % (what, text))
@@ -407,20 +675,36 @@ class _Parser:
         if text.startswith("gl_"):
             raise _Refuse("builtin", "declaring %s" % text)
         if (text in TYPES or text in BUILTIN_FUNCTIONS or text in _STATEMENT_WORDS or text in _PRECISION
-                or text.startswith("rb_") or "__" in text):
-            raise _Refuse("name", "reserved name %r" % text)
+                or text.startswith("rb_") or text.startswith("_") or "__" in text):
+            raise _Refuse("name", "reserved name %r" % text)     # s__x would be reserved by the driver
         if text in CLIENT_UNIFORMS and what != "uniform":
             raise _Refuse("name", "%r is a client uniform" % text)
         if text == "main" and what != "function":
             raise _Refuse("name", "'main' declared as a %s" % what)
         self.info.names.add(text)
+        if what == "function":
+            if text in self.global_syms:
+                raise _Refuse("name", "%r redeclared as a function" % text)
+            return
+        scope = self.scopes[-1] if self.scopes else self.global_syms
+        if text in scope and what != "varying":
+            raise _Refuse("name", "%r redeclared in the same scope" % text)
+        if not self.scopes and text in self.info.functions:
+            raise _Refuse("name", "%r redeclared as a variable" % text)
+        scope[text] = _Sym(type_name, array)
+
+    def lookup(self, name: str) -> Optional[_Sym]:
+        for scope in reversed(self.scopes):
+            hit = scope.get(name)
+            if hit is not None:
+                return hit
+        return self.global_syms.get(name)
 
     def statement_counted(self) -> None:
         self.statements += 1
         if self.statements > STATEMENTS_MAX:
             raise _Refuse("limit", "more than %d statements" % STATEMENTS_MAX)
-        if self.fn is not None:
-            self.fn.base += self.mult
+        self.charge(1, 0)
 
     # top level
     def parse(self) -> _StageInfo:
@@ -429,13 +713,7 @@ class _Parser:
         info = self.info
         if "main" not in info.functions or not info.functions["main"].defined:
             raise _Refuse("structure", "no main()")
-        for name in self.referenced:
-            if name not in info.names:
-                raise _Refuse("name", "undeclared identifier %r" % name)
-        for name in self.called:
-            if name not in info.functions:
-                raise _Refuse("builtin", "unknown function %r" % name)
-        info.work = _call_graph_work(info.functions)
+        info.work, info.size = _call_graph_cost(info.functions, self.prologue, self.work_max)
         return info
 
     def external(self) -> None:
@@ -483,7 +761,9 @@ class _Parser:
                 raise _Refuse("construct", "sampler outside a uniform")
             if type_name == "void":
                 raise _Refuse("syntax", "void variable")
+            self.in_global_init = True
             self.declarators(type_name, "global", is_const, require_init=is_const)
+            self.in_global_init = False
         self.expect(";")
 
     def precision_statement(self) -> None:
@@ -515,14 +795,15 @@ class _Parser:
                     raise _Refuse("uniform", "%s must be a %s" % (name.text, CLIENT_UNIFORMS[name.text]))
             elif type_name == "sampler2D":
                 raise _Refuse("sampler", "sampler %r (only tex and tex2 are bound)" % name.text)
-            self.declare(name, "uniform")
+            array = 0
             if self.peek().text == "[":
                 if type_name == "sampler2D" or name.text in CLIENT_UNIFORMS:
                     raise _Refuse("uniform", "array of %s" % name.text)
                 self.next()
-                self.array_size()
+                array = self.array_size()
             if self.peek().text == "=":
                 raise _Refuse("construct", "uniform initialiser")
+            self.declare(name, "uniform", type_name, array)
             self.info.uniforms[name.text] = type_name
             if len(self.info.uniforms) > UNIFORMS_MAX:
                 raise _Refuse("limit", "more than %d uniforms" % UNIFORMS_MAX)
@@ -534,11 +815,11 @@ class _Parser:
             raise _Refuse("varying", "varying of type %s" % type_name)
         while True:
             name = self.next()
-            self.declare(name, "varying")
-            if self.peek().text in ("[", "="):
-                raise _Refuse("varying", "varying array or initialiser")
             if name.text in self.info.varyings and self.info.varyings[name.text] != type_name:
                 raise _Refuse("varying", "varying %r redeclared" % name.text)
+            self.declare(name, "varying", type_name)
+            if self.peek().text in ("[", "="):
+                raise _Refuse("varying", "varying array or initialiser")
             self.info.varyings[name.text] = type_name
             if len(self.info.varyings) > VARYINGS_MAX:
                 raise _Refuse("limit", "more than %d varyings" % VARYINGS_MAX)
@@ -548,15 +829,18 @@ class _Parser:
     def declarators(self, type_name: str, what: str, is_const: bool, require_init: bool) -> None:
         while True:
             name = self.next()
-            self.declare(name, what)
+            if name.kind != "id":
+                raise _Refuse("syntax", "expected a name for the %s, got %r" % (what, name.text or "end of source"))
+            array = 0
             if self.accept("["):
-                self.array_size()
+                array = self.array_size()
                 if self.peek().text == "=":
                     raise _Refuse("construct", "array initialiser")
             if self.accept("="):
-                self.assignment()
+                self.assignment()                   # the name's scope starts after its initialiser
             elif require_init:
                 raise _Refuse("syntax", "const %r without a value" % name.text)
+            self.declare(name, what, type_name, array)
             if not self.accept(","):
                 return
 
@@ -569,12 +853,15 @@ class _Parser:
             self.declare(name, "function")
         fn = self.info.functions.get(name.text)
         if fn is None:
-            fn = _Function(name.text)
+            fn = _Function(name.text, ret)
             self.info.functions[name.text] = fn
             if len(self.info.functions) > FUNCTIONS_MAX:
                 raise _Refuse("limit", "more than %d functions" % FUNCTIONS_MAX)
+        else:
+            fn.ret = _wider(fn.ret, ret) or ret                   # overloads: cost by the widest result
         self.expect("(")
         params = 0
+        self.scopes = [{}]
         if self.peek().text == "void" and self.peek(1).text == ")":
             self.next()
         if self.peek().text != ")":
@@ -586,33 +873,41 @@ class _Parser:
                 if ptype in ("sampler2D", "void"):
                     raise _Refuse("construct", "%s parameter" % ptype)
                 params += 1
-                if self.peek().kind == "id":
-                    self.declare(self.next(), "parameter")
+                pname = self.next() if self.peek().kind == "id" else None
+                array = 0
                 if self.accept("["):
-                    self.array_size()
+                    array = self.array_size()
+                if pname is not None:
+                    self.declare(pname, "parameter", ptype, array)
                 if not self.accept(","):
                     break
         self.expect(")")
         if name.text == "main" and (ret != "void" or params):
             raise _Refuse("structure", "main must be void main()")
         if self.accept(";"):
+            self.scopes = []
             return
         if fn.defined and name.text == "main":
             raise _Refuse("structure", "main defined twice")
         fn.defined = True
         outer = self.fn
         self.fn, self.mult = fn, 1
-        self.block(0)
+        self.block(0, new_scope=False)              # the body shares the parameters' scope
         self.fn = outer
+        self.scopes = []
 
-    def block(self, depth: int) -> None:
+    def block(self, depth: int, new_scope: bool = True) -> None:
         if depth >= BLOCK_DEPTH_MAX:
             raise _Refuse("limit", "blocks nested deeper than %d" % BLOCK_DEPTH_MAX)
         self.expect("{")
+        if new_scope:
+            self.scopes.append({})
         while not self.accept("}"):
             if self.peek().kind == "eof":
                 raise _Refuse("syntax", "unterminated block")
             self.statement(depth + 1)
+        if new_scope:
+            self.scopes.pop()
 
     def statement(self, depth: int) -> None:
         t = self.peek()
@@ -625,6 +920,7 @@ class _Parser:
             word = t.text
             if word == "if":
                 self.next()
+                self.charge(0, 0, SIZE_PER_BRANCH)
                 self.expect("(")
                 self.expression()
                 self.expect(")")
@@ -665,7 +961,9 @@ class _Parser:
     def sub_statement(self, depth: int) -> None:
         if depth >= BLOCK_DEPTH_MAX:
             raise _Refuse("limit", "blocks nested deeper than %d" % BLOCK_DEPTH_MAX)
+        self.scopes.append({})
         self.statement(depth + 1)
+        self.scopes.pop()
 
     def local_declaration(self) -> None:
         is_const = False
@@ -685,7 +983,8 @@ class _Parser:
         if self.next().text != "int":
             raise _Refuse("loop", "loop variable must be a fresh int")
         var = self.next()
-        self.declare(var, "loop variable")
+        self.scopes.append({})
+        self.declare(var, "loop variable", "int")
         self.expect("=")
         start = self.int_literal()
         self.expect(";")
@@ -701,13 +1000,13 @@ class _Parser:
         count = _loop_count(start, op, bound, step)
         if count is None:
             raise _Refuse("loop", "loop runs more than %d times" % LOOP_ITERATIONS_MAX)
+        self.charge(COST_LOOP * count, 0)               # the header, once per iteration
         body_start = self.i
         outer = self.mult
         self.mult = outer * max(count, 1)
-        if self.mult > WORK_MAX:
-            raise _Refuse("work", "nested loops over the work bound")
         self.sub_statement(depth)
         self.mult = outer
+        self.scopes.pop()
         _check_not_written(self.toks[body_start:self.i], var.text)
 
     def int_literal(self) -> int:
@@ -731,63 +1030,86 @@ class _Parser:
             return amount if b.text == "+=" else -amount
         raise _Refuse("loop", "loop step must be ++, --, += or -= a literal")
 
-    # expressions
+    # expressions: each returns the GLSL type of its value (None when unknown, costed as a vec4)
     def enter(self) -> None:
         self.depth += 1
+        if self.depth == 1:
+            self.expr_nodes = 0                         # a new full expression
         if self.depth > EXPR_DEPTH_MAX:
             raise _Refuse("limit", "expression nested deeper than %d" % EXPR_DEPTH_MAX)
 
-    def expression(self) -> None:
-        self.assignment()
+    def expression(self) -> Optional[str]:
+        value = self.assignment()
         if self.peek().text == ",":
             raise _Refuse("construct", "comma operator")
+        return value
 
-    def assignment(self) -> None:
+    def assignment(self) -> Optional[str]:
         self.enter()
-        self.ternary()
+        target = self.ternary()
         t = self.peek()
         self.refuse_word(t)
         if t.text in _ASSIGN_OPS:
             self.next()
-            self.assignment()
+            value = self.assignment()
+            if t.text == "=":
+                self.charge(0)
+            else:
+                _, cost, extra = _arith(t.text[0], target, value)
+                self.charge(cost, 1, extra)
         self.depth -= 1
+        return target
 
-    def ternary(self) -> None:
-        self.binary(0)
+    def ternary(self) -> Optional[str]:
+        value = self.binary(0)
         if self.accept("?"):
             self.enter()
-            self.assignment()
+            first = self.assignment()
             self.expect(":")
-            self.assignment()
+            second = self.assignment()
             self.depth -= 1
+            value = _wider(first, second)
+            self.charge(COST_SELECT * _components(value))
+        return value
 
-    def binary(self, level: int) -> None:
+    def binary(self, level: int) -> Optional[str]:
         if level == len(_BINARY_LEVELS):
-            self.unary()
-            return
-        self.binary(level + 1)
+            return self.unary()
+        left = self.binary(level + 1)
         while True:
             t = self.peek()
             self.refuse_word(t)
             if t.kind == "op" and t.text in _BINARY_LEVELS[level]:
                 self.next()
-                self.binary(level + 1)
+                right = self.binary(level + 1)
+                extra = 0
+                if t.text in ("+", "-", "*", "/"):
+                    left, cost, extra = _arith(t.text, left, right)
+                elif t.text in ("==", "!="):
+                    left, cost = "bool", max(_components(left), _components(right))
+                else:
+                    left, cost = "bool", 1
+                self.charge(cost, 1, extra)
             else:
-                return
+                return left
 
-    def unary(self) -> None:
+    def unary(self) -> Optional[str]:
         t = self.peek()
         self.refuse_word(t)
         if t.kind == "op" and t.text in ("+", "-", "!", "++", "--"):
             self.next()
             self.enter()
-            self.unary()
+            value = self.unary()
             self.depth -= 1
-            return
-        self.postfix()
+            if t.text == "!":
+                self.charge(1)
+                return "bool"
+            self.charge(0 if t.text == "+" else _components(value))
+            return value
+        return self.postfix()
 
-    def postfix(self) -> None:
-        self.primary()
+    def postfix(self) -> Optional[str]:
+        value = self.primary()
         while True:
             t = self.peek()
             self.refuse_word(t)
@@ -795,6 +1117,8 @@ class _Parser:
                 self.next()
                 self.expression()
                 self.expect("]")
+                value = _index_type(value)
+                self.charge(1)
             elif t.text == ".":
                 self.next()
                 f = self.next()
@@ -803,29 +1127,33 @@ class _Parser:
                 if f.text == "length":
                     self.expect("(")
                     self.expect(")")
+                    value = "int"
                 elif not _SWIZZLE_RE.match(f.text):
                     raise _Refuse("construct", "field %r (no structs)" % f.text)
+                else:
+                    value = _make_type(_dims(value)[0], 1, len(f.text))
+                self.charge(0)
             elif t.text in ("++", "--"):
                 self.next()
+                self.charge(_components(value))
             else:
-                return
+                return value
 
-    def arguments(self) -> int:
+    def arguments(self) -> List[Optional[str]]:
         self.expect("(")
-        count = 0
+        args: List[Optional[str]] = []
         if self.accept(")"):
-            return 0
+            return args
         if self.peek().text == "void" and self.peek(1).text == ")":
             self.next()
             self.next()
-            return 0
+            return args
         while True:
-            self.assignment()
-            count += 1
-            if count > 16:
+            args.append(self.assignment())
+            if len(args) > 16:
                 raise _Refuse("limit", "too many arguments")
             if self.accept(")"):
-                return count
+                return args
             self.expect(",")
 
     def texture_call(self, word: str) -> None:
@@ -847,70 +1175,96 @@ class _Parser:
                 return
             self.expect(",")
 
-    def primary(self) -> None:
+    def no_call_here(self, word: str) -> None:
+        if self.in_global_init:
+            raise _Refuse("global", "function call %r in a global initialiser (it would run per invocation)"
+                          % word)
+
+    def primary(self) -> Optional[str]:
         t = self.next()
         self.refuse_word(t)
         if t.kind == "num":
-            return
+            self.charge(0)
+            return _literal_type(t.text)
         if t.text == "(":
-            self.expression()
+            value = self.expression()
             self.expect(")")
-            return
+            return value
         if t.kind != "id":
             raise _Refuse("syntax", "unexpected %r" % (t.text or "end of source"))
         word = t.text
         if word in ("true", "false"):
-            return
+            self.charge(0)
+            return "bool"
         if word in TYPES:
             if word in ("void", "sampler2D"):
                 raise _Refuse("syntax", "%s in an expression" % word)
             if self.peek().text == "[":
                 raise _Refuse("construct", "array constructor")
             self.arguments()
-            return
+            self.charge(_components(word))                  # constructors by size
+            return word
         if word in BUILTIN_FUNCTIONS:
             only = BUILTIN_FUNCTIONS[word]
             if only and only != self.stage:
                 raise _Refuse("builtin", "%s() in the %s shader" % (word, self.stage))
             if self.peek().text != "(":
                 raise _Refuse("syntax", "%s used as a value" % word)
+            self.no_call_here(word)
+            if word == "ftransform":
+                if self.peek(1).text != ")":
+                    raise _Refuse("syntax", "ftransform takes no arguments: only ftransform() is accepted")
+                self.next()
+                self.next()
+                self.info.uses.update(("rb_ModelViewProjectionMatrix", "rb_Vertex"))
+                self.charge(COST_FTRANSFORM)
+                return "vec4"
             if word in _TEXTURE_FUNCTIONS:
                 self.texture_call(word)
-            else:
-                if word == "ftransform":
-                    self.info.uses.update(("rb_ModelViewProjectionMatrix", "rb_Vertex"))
-                self.arguments()
-            if self.fn is not None:
-                self.fn.base += self.mult if word in _TEXTURE_FUNCTIONS else 0
-            return
+                self.charge(COST_TEXTURE)
+                return "vec4"
+            args = self.arguments()
+            result = _builtin_result(word, args)
+            extra = _COMPILE_EXTRA.get(word, 0) * max([_components(a) for a in args] + [1])
+            self.charge(_builtin_cost(word, args, result), 1, extra)
+            return result
         if word.startswith("gl_"):
-            self.gl_name(word)
-            return
+            value = self.gl_name(word)
+            self.charge(0)
+            return value
         if word in _STATEMENT_WORDS or word in _PRECISION:
             raise _Refuse("syntax", "unexpected %r" % word)
-        if word.startswith("rb_") or "__" in word:
+        if word.startswith("rb_") or word.startswith("_") or "__" in word:
             raise _Refuse("name", "reserved name %r" % word)
         if self.peek().text == "(":
             if word == "main":
                 raise _Refuse("structure", "call to main")
-            self.called.append(word)
+            self.no_call_here(word)
+            fn = self.info.functions.get(word)
+            if fn is None:
+                raise _Refuse("builtin", "unknown function %r (not declared before this call)" % word)
             if self.fn is not None:
                 self.fn.calls.append((word, self.mult))
             self.arguments()
-            return
-        if word in CLIENT_UNIFORMS and word not in self.info.uniforms:
+            self.charge(COST_CALL)
+            return fn.ret
+        sym = self.lookup(word)
+        if sym is None:
             raise _Refuse("name", "undeclared identifier %r" % word)
-        if word in CLIENT_UNIFORMS and CLIENT_UNIFORMS[word] == "sampler2D":
+        if sym.type == "sampler2D":
             raise _Refuse("sampler", "sampler %s used outside a texture lookup" % word)
-        self.referenced.append(word)
+        self.charge(0)
+        return sym.type + ("[%d]" % sym.array if sym.array else "")
 
-    def gl_name(self, word: str) -> None:
+    def gl_name(self, word: str) -> str:
         entry = _GL_NAMES.get(word)
         if entry is None:
             raise _Refuse("builtin", "unknown built-in %s" % word)
         if self.stage not in entry:
             raise _Refuse("builtin", "%s in the %s shader" % (word, self.stage))
         self.info.uses.update(entry[self.stage][1])
+        if word == "gl_FrontColor":
+            self.info.writes_front_color = True
         if word in ("gl_TexCoord", "gl_FragData"):
             self.expect("[")
             index = _int_value(self.next())
@@ -920,6 +1274,7 @@ class _Parser:
             self.expect("]")
             if word == "gl_TexCoord":
                 self.info.texcoord_sets = max(self.info.texcoord_sets, index + 1)
+        return _GL_TYPES[word]
 
 
 def _int_value(t: _Tok) -> int:
@@ -960,14 +1315,18 @@ def _check_not_written(body: Sequence[_Tok], var: str) -> None:
             raise _Refuse("loop", "loop variable %r redeclared in the body" % var)
 
 
-def _call_graph_work(functions: Dict[str, _Function]) -> int:
-    """Static work of main: statements times loop counts, calls inlined. Refuses recursion."""
-    done: Dict[str, int] = {}
+def _call_graph_cost(functions: Dict[str, _Function], prologue: _Function, work_max: int) -> Tuple[int, int]:
+    """(work of one invocation, compile size) with every call inlined; refuses recursion and either bound.
+
+    The work is main's (with the global initialisers, which run before it); the compile size is the sum over
+    every defined function, called or not (the driver compiles them all)."""
+    done: Dict[str, Tuple[int, int]] = {}
     state: Dict[str, int] = {}
 
-    def visit(name: str, depth: int) -> int:
-        if done.get(name) is not None:
-            return done[name]
+    def visit(name: str, depth: int) -> Tuple[int, int]:
+        hit = done.get(name)
+        if hit is not None:
+            return hit
         if state.get(name) == 1:
             raise _Refuse("recursion", "recursion through %r" % name)
         if depth > FUNCTIONS_MAX + 1:
@@ -976,33 +1335,59 @@ def _call_graph_work(functions: Dict[str, _Function]) -> int:
         if not fn.defined:
             raise _Refuse("structure", "function %r declared but never defined" % name)
         state[name] = 1
-        total = fn.base
+        work, size = fn.work, fn.size
         for callee, mult in fn.calls:
-            total += mult * (1 + visit(callee, depth + 1))
-            if total > WORK_MAX:
-                raise _Refuse("work", "static work over %d" % WORK_MAX)
+            callee_work, callee_size = visit(callee, depth + 1)
+            work += mult * callee_work
+            size += mult * callee_size
+            if work > work_max:
+                raise _Refuse("work", "static work over %d per invocation (calls inlined)" % work_max)
+            if size > UNROLLED_MAX:
+                raise _Refuse("complexity", "unrolled size over %d (calls inlined)" % UNROLLED_MAX)
         state[name] = 2
-        done[name] = total
-        return total
+        done[name] = (work, size)
+        return work, size
 
+    total_size = prologue.size
     for name in sorted(functions):          # every function, so recursion outside main is refused too
         if functions[name].defined:
-            visit(name, 0)
-    return done.get("main", 0)
+            total_size += visit(name, 0)[1]
+            if total_size > UNROLLED_MAX:
+                raise _Refuse("complexity", "unrolled size over %d (all functions)" % UNROLLED_MAX)
+    work = done["main"][0] + prologue.work
+    if work > work_max:
+        raise _Refuse("work", "static work over %d per invocation (with the global initialisers)" % work_max)
+    return work, total_size
 
 
 # -- translation -----------------------------------------------------------------------------------
+
+def _main_body_start(toks: List[_Tok]) -> int:
+    """Index of the '{' that opens main's definition (-1 when there is none)."""
+    for k, t in enumerate(toks):
+        if t.text == "main" and t.kind == "id" and k + 1 < len(toks) and toks[k + 1].text == "(":
+            j = k + 2
+            while j < len(toks) and toks[j].text != ")":
+                j += 1
+            if j + 1 < len(toks) and toks[j + 1].text == "{":
+                return j + 1
+    return -1
+
 
 def _emit(info: _StageInfo, shared: Dict[str, Any]) -> str:
     stage = info.stage
     head: List[str] = ["#version 330 core"]
     uses = shared["uses"]
+    # a pixel stage that reads the colour of a vertex stage that never writes it gets the material colour,
+    # as the fixed-function vertex stage would have passed it
+    pass_colour = stage == VERTEX and "rb_FrontColor" in uses and not info.writes_front_color
+    own = info.uses | ({"rb_Color"} if pass_colour else set())
     if stage == VERTEX:
         for name, typ in _VERTEX_INPUTS.items():
-            if name in info.uses:
+            if name in own:
                 head.append("in %s %s;" % (typ, name))
     for name, typ in _MATRIX_UNIFORMS.items():
-        if name in info.uses:
+        if name in own:
             head.append("uniform %s %s;" % (typ, name))
     direction = "out" if stage == VERTEX else "in"
     if shared["texcoord_sets"]:
@@ -1013,6 +1398,7 @@ def _emit(info: _StageInfo, shared: Dict[str, Any]) -> str:
         head.append("out vec4 rb_FragColor;")
     body: List[str] = []
     toks = info.tokens
+    inject_at = _main_body_start(toks) if pass_colour else -1
     k = 0
     while k < len(toks):
         t = toks[k]
@@ -1023,7 +1409,7 @@ def _emit(info: _StageInfo, shared: Dict[str, Any]) -> str:
                 text = direction
             elif text == "ftransform":
                 body.append("(rb_ModelViewProjectionMatrix * rb_Vertex)")
-                k += 3                       # ftransform ( )
+                k += 3                       # ftransform ( ), the only form the parser accepts
                 continue
             elif text in _TEXTURE_FUNCTIONS:
                 text = _TEXTURE_FUNCTIONS[text]
@@ -1036,6 +1422,8 @@ def _emit(info: _StageInfo, shared: Dict[str, Any]) -> str:
             elif text in info.names and text != "main" and text not in CLIENT_UNIFORMS:
                 text = "s_" + text
         body.append(text)
+        if k == inject_at:
+            body.append("rb_FrontColor = rb_Color ;")
         k += 1
     return "\n".join(head) + "\n" + " ".join(body) + "\n"
 
@@ -1048,24 +1436,69 @@ def _analyse(stage: str, source: str) -> _StageInfo:
     return info
 
 
+def stage_metrics(stage: str, source: Any) -> Union[StageMetrics, Refusal]:
+    """The static costs of one stage, or why it is refused. Never raises."""
+    try:
+        info = _analyse(stage, source)
+        return StageMetrics(stage, info.work, info.size, info.nodes, info.largest_expression)
+    except _Refuse as exc:
+        return Refusal(exc.kind, exc.reason, stage)
+    except RecursionError:
+        return Refusal("limit", "nesting too deep", stage)
+    except Exception as exc:  # a parser bug must not reach the frame loop
+        return Refusal("internal", "%s: %s" % (type(exc).__name__, str(exc)[:80]), stage)
+
+
+# The client's stage for an object that has a script shader for only the other one. The real client's old
+# pipeline ran a lone vertex shader with fixed-function texturing (texture unit 0 times the interpolated colour)
+# and a lone pixel shader after fixed-function transform; these are those, in the same dialect, validated and
+# translated like a script's own text. The fixed-function fog has no counterpart: the 3D scripts bake their own
+# fog into their pixel shaders, and gl_Fog is not mapped.
+DEFAULT_PIXEL_TEXTURED = "uniform sampler2D tex; void main() { gl_FragColor = texture2D(tex, gl_TexCoord[0].st) * " \
+                         "gl_Color; }"
+DEFAULT_PIXEL_COLOUR = "void main() { gl_FragColor = gl_Color; }"
+
+
+def _default_vertex_source(pixel: _StageInfo) -> str:
+    decls = " ".join("varying %s %s;" % (typ, name) for name, typ in sorted(pixel.varyings.items()))
+    writes = ["gl_Position = ftransform();", "gl_FrontColor = gl_Color;"]
+    for n in range(pixel.texcoord_sets):
+        writes.append("gl_TexCoord[%d] = %s;" % (n, "gl_MultiTexCoord0" if n == 0 else "vec4(0.0, 0.0, 0.0, 1.0)"))
+    writes += ["%s = %s(0.0);" % (name, typ) for name, typ in sorted(pixel.varyings.items())]
+    return decls + " void main() { " + " ".join(writes) + " }"
+
+
+def _present(source: Any) -> bool:
+    return not (source is None or (isinstance(source, str) and not source.strip()))
+
+
 def translate_pair(vertex_source: Any, pixel_source: Any) -> Union[Translation, Refusal]:
-    """Validate both stages and return the core-profile sources, or a Refusal. Never raises."""
+    """Validate both stages and return the core-profile sources, or a Refusal. Never raises. A missing
+    (empty or None) stage is the client's default for it (``DEFAULT_PIXEL_*``, :func:`_default_vertex_source`);
+    both missing is a refusal."""
     stage = VERTEX
     try:
-        if not vertex_source or not pixel_source:
-            return Refusal("structure", "both stages are needed", "" if not vertex_source else PIXEL)
-        vs = _analyse(VERTEX, vertex_source)
-        stage = PIXEL
-        ps = _analyse(PIXEL, pixel_source)
+        has_vertex, has_pixel = _present(vertex_source), _present(pixel_source)
+        if not has_vertex and not has_pixel:
+            return Refusal("structure", "no shader stage")
+        if has_vertex:
+            vs = _analyse(VERTEX, vertex_source)
+            stage = PIXEL
+            ps = _analyse(PIXEL, pixel_source if has_pixel else
+                          DEFAULT_PIXEL_TEXTURED if vs.texcoord_sets else DEFAULT_PIXEL_COLOUR)
+        else:
+            stage = PIXEL
+            ps = _analyse(PIXEL, pixel_source)
+            stage = VERTEX
+            vs = _analyse(VERTEX, _default_vertex_source(ps))
         stage = ""
         for name, typ in ps.varyings.items():
             if vs.varyings.get(name) != typ:
                 return Refusal("varying", "pixel varying %r is not a %s varying of the vertex shader"
                                % (name, typ), PIXEL)
-        work = vs.work + ps.work
-        if work > WORK_MAX:
-            return Refusal("work", "static work %d over %d" % (work, WORK_MAX))
         uses = vs.uses | ps.uses
+        if "rb_FrontColor" in uses and not vs.writes_front_color:
+            uses.add("rb_Color")
         shared = {"uses": uses, "texcoord_sets": max(vs.texcoord_sets, ps.texcoord_sets)}
         uniforms = {n for n in CLIENT_UNIFORMS if n in vs.uniforms or n in ps.uniforms}
         for name in uniforms:
@@ -1199,7 +1632,8 @@ class ServerProgram:
 def compile_pair(vertex_source: Any, pixel_source: Any, ctx: Any,
                  time_limit: float = COMPILE_TIME_MAX_S,
                  clock: Any = time.perf_counter) -> Union[ServerProgram, Refusal]:
-    """Translate, validate, then compile and link once. Never raises."""
+    """Translate, validate, then compile and link once. Never raises. A refusal by the driver carries the
+    seconds it took (``Refusal.seconds``)."""
     translated = translate_pair(vertex_source, pixel_source)
     if isinstance(translated, Refusal):
         return translated
@@ -1207,15 +1641,17 @@ def compile_pair(vertex_source: Any, pixel_source: Any, ctx: Any,
     try:
         program = ctx.program(vertex_shader=translated.vertex, fragment_shader=translated.pixel)
     except Exception as exc:
+        elapsed = clock() - started
         first = " ".join(line.strip() for line in str(exc).splitlines() if "error" in line.lower())
-        return Refusal("compile", (first or type(exc).__name__)[:REASON_MAX])
+        return Refusal("compile", (first or type(exc).__name__)[:REASON_MAX], seconds=elapsed)
     elapsed = clock() - started
     if elapsed > time_limit:
         try:
             program.release()
         except Exception:
             pass
-        return Refusal("slow", "compile and link took %.3f s (limit %.3f s)" % (elapsed, time_limit))
+        return Refusal("slow", "compile and link took %.3f s (limit %.3f s)" % (elapsed, time_limit),
+                       seconds=elapsed)
     return ServerProgram(ctx, program, translated, elapsed)
 
 
@@ -1229,7 +1665,15 @@ def pair_key(vertex_source: Any, pixel_source: Any) -> str:
 
 
 class ShaderCache:
-    """Programs by pair hash: bounded LRU of programs, bounded memo of refusals."""
+    """Programs by pair key: bounded LRU of programs, bounded memo of refusals, and the session's backstops.
+
+    Every compile, whichever entry point asks, counts against ``compiles_per_frame`` and ``compiles_per_second``.
+    A refused text (by the validator or the driver) is remembered and never compiled again. The session budget:
+    ``SESSION_SLOW_MAX`` pairs that took longer than ``time_limit``, or more than
+    ``SESSION_COMPILE_SECONDS_MAX`` of driver time inside any ``SESSION_COMPILE_WINDOW_S``, turn server shading
+    off for the rest of the session (``disabled`` holds why; one log line): every lookup is then a refusal and
+    the programs are released at the next :meth:`begin_frame`, so every object goes back to the client's own
+    shading."""
 
     def __init__(self, ctx: Any, max_programs: int = CACHE_PROGRAMS, max_refusals: int = CACHE_REFUSALS,
                  compiles_per_frame: int = COMPILES_PER_FRAME, time_limit: float = COMPILE_TIME_MAX_S,
@@ -1246,9 +1690,12 @@ class ShaderCache:
         self.compile_times: List[float] = []
         self._budget = compiles_per_frame
         self.compiles_per_second = compiles_per_second
-        self._window_start = float("-inf")      # keyed compiles: the one-second window and its count
+        self._window_start = float("-inf")      # the one-second rate window and its count
         self._window_count = 0
         self._retired: List[ServerProgram] = []
+        self.disabled: Optional[str] = None      # why server shading is off for the session
+        self.slow_pairs = 0
+        self._spent: "deque[Tuple[float, float]]" = deque()     # (when, driver seconds) inside the window
 
     def begin_frame(self) -> None:
         self._budget = self.compiles_per_frame
@@ -1257,21 +1704,44 @@ class ShaderCache:
             old.release()
 
     def get(self, vertex_source: Any, pixel_source: Any) -> Union[ServerProgram, Refusal, None]:
+        """The program for this text pair (keyed by its hash); None while the compile budget is spent."""
         try:
-            return self._get(vertex_source, pixel_source)
+            return self._lookup(pair_key(vertex_source, pixel_source), vertex_source, pixel_source)
         except Exception as exc:  # never into the frame loop
             self.stats["internal"] += 1
             return Refusal("internal", "%s: %s" % (type(exc).__name__, str(exc)[:80]))
 
-    def _get(self, vertex_source: Any, pixel_source: Any) -> Union[ServerProgram, Refusal, None]:
-        key = pair_key(vertex_source, pixel_source)
+    def get_keyed(self, key: str, vertex_source: Any, pixel_source: Any) -> Union[ServerProgram, Refusal, None]:
+        """Like :meth:`get` with the caller's ``key`` (the hashes the override store computed) instead of a hash
+        of the text, so no shader text is hashed per frame. A program pushed out of the LRU (or found broken)
+        is released at the next :meth:`begin_frame`, so one the frame already drew with stays valid until the
+        frame ends."""
+        try:
+            return self._lookup(key, vertex_source, pixel_source)
+        except Exception as exc:  # never into the frame loop
+            self.stats["internal"] += 1
+            return Refusal("internal", "%s: %s" % (type(exc).__name__, str(exc)[:80]))
+
+    def peek(self, key: str) -> Optional[ServerProgram]:
+        """The program held under ``key`` (refreshed in the LRU order), None when absent, broken or disabled."""
+        if self.disabled is not None:
+            return None
         prog = self.programs.get(key)
+        if prog is None:
+            return None
+        if prog.broken:
+            self.programs.pop(key)
+            self._retired.append(prog)
+            self._refuse(key, Refusal("draw", "draw failed: " + prog.last_error))
+            return None
+        self.programs.move_to_end(key)
+        return prog
+
+    def _lookup(self, key: str, vertex_source: Any, pixel_source: Any) -> Union[ServerProgram, Refusal, None]:
+        if self.disabled is not None:
+            return Refusal("disabled", self.disabled)
+        prog = self.peek(key)
         if prog is not None:
-            if prog.broken:
-                self.programs.pop(key)
-                prog.release()
-                return self._refuse(key, Refusal("draw", "draw failed: " + prog.last_error))
-            self.programs.move_to_end(key)
             return prog
         refused = self.refusals.get(key)
         if refused is not None:
@@ -1279,71 +1749,52 @@ class ShaderCache:
             return refused
         if self._budget <= 0:
             return None
+        now = self.clock()
+        if now - self._window_start >= 1.0:
+            self._window_start, self._window_count = now, 0
+        if self._window_count >= self.compiles_per_second:
+            return None
         self._budget -= 1
+        self._window_count += 1
         result = compile_pair(vertex_source, pixel_source, self.ctx, self.time_limit, self.clock)
+        seconds = result.compile_seconds if isinstance(result, ServerProgram) else result.seconds
         if isinstance(result, Refusal):
-            return self._refuse(key, result)
-        self.stats["compiled"] += 1
-        self.compile_times.append(result.compile_seconds)
-        del self.compile_times[:-64]
-        self.programs[key] = result
-        while len(self.programs) > self.max_programs:
-            _, old = self.programs.popitem(last=False)
-            old.release()
-            self.stats["evicted"] += 1
-        return result
-
-    # -- programs under a caller-supplied key (the renderer keys them by the override's stored hashes, so
-    # no shader text is hashed per frame) ------------------------------------------------------------------
-
-    def peek(self, key: str) -> Optional[ServerProgram]:
-        """The program held under ``key`` (refreshed in the LRU order), None when absent or broken."""
-        prog = self.programs.get(key)
-        if prog is None:
-            return None
-        if prog.broken:
-            self.programs.pop(key)
-            self._retired.append(prog)
-            return None
-        self.programs.move_to_end(key)
-        return prog
-
-    def get_keyed(self, key: str, vertex_source: Any, pixel_source: Any) -> Union[ServerProgram, Refusal, None]:
-        """Like :meth:`get` with the caller's ``key`` instead of a hash of the text. A new program counts
-        against the per-frame budget and ``compiles_per_second`` (None when either is spent). A refusal is
-        returned but not memoized: the caller decides when to try a text again. A program pushed out of the
-        LRU (or found broken) is released at the next :meth:`begin_frame`, so one the frame already drew
-        with stays valid until the frame ends."""
-        try:
-            prog = self.peek(key)
-            if prog is not None:
-                return prog
-            if self._budget <= 0:
-                return None
-            now = self.clock()
-            if now - self._window_start >= 1.0:
-                self._window_start, self._window_count = now, 0
-            if self._window_count >= self.compiles_per_second:
-                return None
-            self._budget -= 1
-            self._window_count += 1
-            result = compile_pair(vertex_source, pixel_source, self.ctx, self.time_limit, self.clock)
-            if isinstance(result, Refusal):
-                self.stats["refused"] += 1
-                self.stats["refused:" + result.kind] += 1
-                return result
+            self._refuse(key, result)
+        else:
             self.stats["compiled"] += 1
-            self.compile_times.append(result.compile_seconds)
+            self.compile_times.append(seconds)
             del self.compile_times[:-64]
             self.programs[key] = result
             while len(self.programs) > self.max_programs:
                 _, old = self.programs.popitem(last=False)
                 self._retired.append(old)
                 self.stats["evicted"] += 1
-            return result
-        except Exception as exc:  # never into the frame loop
-            self.stats["internal"] += 1
-            return Refusal("internal", "%s: %s" % (type(exc).__name__, str(exc)[:80]))
+        self._account(now, seconds)
+        return result
+
+    def _account(self, now: float, seconds: float) -> None:
+        """The session budget: slow pairs and driver time inside the window."""
+        if seconds > self.time_limit:
+            self.slow_pairs += 1
+        if seconds > 0.0:
+            self._spent.append((now, seconds))
+        while self._spent and now - self._spent[0][0] > SESSION_COMPILE_WINDOW_S:
+            self._spent.popleft()
+        spent = sum(s for _, s in self._spent)
+        if self.slow_pairs >= SESSION_SLOW_MAX:
+            self.disable("%d shader pairs were slow to compile" % self.slow_pairs)
+        elif spent > SESSION_COMPILE_SECONDS_MAX:
+            self.disable("%.1f s of shader compiling within %.0f s" % (spent, SESSION_COMPILE_WINDOW_S))
+
+    def disable(self, reason: str) -> None:
+        """Turn server shading off for the rest of the session (once; logged once)."""
+        if self.disabled is not None:
+            return
+        self.disabled = reason
+        self.stats["disabled"] = 1
+        _log.warning("server shaders off for this session: %s", reason)
+        self._retired.extend(self.programs.values())
+        self.programs.clear()
 
     def _refuse(self, key: str, refusal: Refusal) -> Refusal:
         self.stats["refused"] += 1

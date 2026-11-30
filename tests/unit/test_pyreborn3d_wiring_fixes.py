@@ -346,7 +346,7 @@ def test_a_second_object_with_new_text_keeps_its_program_and_the_budget_is_globa
     assert ctx.calls <= 3 + 1
 
 
-def test_refused_text_does_not_fill_the_refusal_memo_or_retry_every_frame():
+def test_refused_text_is_remembered_but_not_retried_every_frame():
     from pyreborn3d.render import server_shaders as S
     T = _fakes()
     now = [0.0]
@@ -359,8 +359,10 @@ def test_refused_text_does_not_fill_the_refusal_memo_or_retry_every_frame():
             "#define X %d\nvoid main() { gl_FragColor = vec4(1.0); }" % frame
         got = slots.program(5, _override(T, ps))
         good = got if isinstance(got, S.ServerProgram) and good is None else good
-    assert good is not None and not cache.refusals
-    assert cache.stats["refused"] <= 5
+    assert good is not None
+    # every refused text is remembered (never compiled again), and only the texts actually tried: at most
+    # one per object every half second
+    assert len(cache.refusals) == cache.stats["refused"] <= 5
 
 
 def test_the_old_program_is_released_only_at_the_next_frame():
@@ -431,5 +433,78 @@ def test_renderer_draws_a_changing_shader_with_the_server_program_every_frame(mo
     print("compiled in 60 frames:", compiled, "native frames after the first program:", native)
     assert native == 0
     assert compiled <= 3
+    part.release()
+    r.release()
+
+
+# -- 5. one script stage alone: the other is the client's default ------------------------------------------------
+
+def _single(T, member, text):
+    from pyreborn3d.scripts.scene_overrides import ObjectOverride, shader_hash, shader_shape_hash
+    ov = ObjectOverride()
+    ov.shaders = {member: text}
+    ov.shader_hashes = {member: shader_hash(text)}
+    ov.shader_shapes = {member: shader_shape_hash(text)}
+    return ov
+
+
+def test_a_single_stage_override_gets_a_program_and_keeps_it():
+    from pyreborn3d.render import server_shaders as S
+    T = _fakes()
+    now = [0.0]
+    slots, cache, ctx = _slots(lambda: now[0])
+    vertex_only = _single(T, "vertexshader", T.POSE_VS)
+    first = slots.program(1, vertex_only)
+    assert isinstance(first, S.ServerProgram), first
+    pixel_only = _single(T, "pixelshader", T.light_ps())
+    cache.begin_frame()
+    assert isinstance(slots.program(2, pixel_only), S.ServerProgram)
+    for frame in range(10):
+        now[0] += 0.1
+        cache.begin_frame()
+        assert slots.program(1, vertex_only) is first
+    assert ctx.calls == 2
+    # a blank other stage is no stage
+    blank = _single(T, "vertexshader", T.POSE_VS)
+    blank.shaders["pixelshader"] = "   "
+    cache.begin_frame()
+    assert slots.program(3, blank) is first and ctx.calls == 2
+    # neither stage: the native draw, no slot
+    assert slots.program(4, _single(T, "pixelshader", "")) is None and 4 not in slots.slots
+
+
+def test_the_hud_says_when_server_shading_turned_itself_off():
+    from types import SimpleNamespace
+    from pyreborn3d.render import server_shaders as S
+    from pyreborn3d.render.renderer import Renderer
+    T = _fakes()
+    cache = S.ShaderCache(T.FakeCtx())
+    view = SimpleNamespace(shader_cache=cache, server_draws=0)
+    assert "server shaders on" in Renderer.shader_status.fget(view)
+    cache.disable("3 shader pairs were slow to compile")
+    line = Renderer.shader_status.fget(view)
+    assert "off for this session" in line and "slow to compile" in line
+
+
+def test_renderer_draws_vertex_only_and_pixel_only_objects():
+    from test_pyreborn3d_wiring import _shader_scene, _PS
+    from pyreborn3d.render.renderer import OffscreenTarget
+    ctx = _egl()
+    r, px, part = _shader_scene(ctx, True, "")                 # the vertex shader alone
+    assert r.server_draws == 1 and r.pose_scales_ignored == 0, r.shader_status
+    assert px[32, 32].max() > 0                                # the default stage drew the material colour
+    part.release()
+    r.release()
+    r, px, part = _shader_scene(ctx, True, _PS)
+    import test_pyreborn3d_wiring as W
+    world = W.World()
+    world.overrides = W.SceneOverrides()
+    world.objects[1] = W.WorldObject(1, "GameObject", name="Q", shape="quad.3ds", position=(0.0, 0.0, 0.0))
+    world.class_by_ghost[1] = "GameObject"
+    world.overrides.write_object(1, "pixelshader", _PS.replace("varying vec2 uv; ", ""))   # the pixel shader alone
+    target = OffscreenTarget(ctx, (64, 64))
+    for _ in range(2):
+        r.render(world, space.Camera(position=(0.0, -3.0, 0.0)), (64, 64), target.draw_target)
+    assert r.server_draws == 1, r.shader_status
     part.release()
     r.release()

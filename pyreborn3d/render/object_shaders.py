@@ -10,8 +10,13 @@ most that), the cache's per-second budget caps all objects together, and an obje
 its shape never falls back to the native draw. A different shape, a refusal of the first text, or an exhausted
 budget with no program yet, is the native draw.
 
+An object with a script shader for only ONE stage (a vertex shader and no pixel shader, or the reverse) gets a
+program too: the cache pairs the script's stage with the client's default for the other one
+(:func:`.server_shaders.translate_pair`), keyed ``"<vertex hash>:"`` or ``":<pixel hash>"``.
+
 No shader text is hashed here: the keys are the hashes the override store computed when the script wrote the
-text (:class:`pyreborn3d.world.ResolvedOverride`).
+text (:class:`pyreborn3d.world.ResolvedOverride`, or the override's ``shader_hashes`` for a single stage); only a
+hand-built override without stored hashes is hashed.
 """
 from __future__ import annotations
 
@@ -23,6 +28,33 @@ from .server_shaders import ServerProgram, ShaderCache
 
 MIN_RECOMPILE_INTERVAL_S = 0.5
 MAX_SLOTS = 8192
+
+
+def _usable(text: Any) -> bool:
+    return isinstance(text, str) and bool(text.strip())
+
+
+def shader_keys(ov: Any) -> Optional[Tuple[str, Tuple[str, str]]]:
+    """(text key, shape key) of an override's shader stages: a pair, or one stage alone; None without any."""
+    from ..world import resolved_override
+    resolved = resolved_override(ov)
+    if resolved.shader_key is not None and resolved.shape_key is not None:
+        return "%s:%s" % resolved.shader_key, resolved.shape_key
+    shaders = getattr(ov, "shaders", None) or {}
+    present = [m for m in ("vertexshader", "pixelshader") if _usable(shaders.get(m))]
+    if len(present) != 1:
+        return None
+    member = present[0]
+    text = shaders[member]
+    hashes = getattr(ov, "shader_hashes", None) or {}
+    shapes = getattr(ov, "shader_shapes", None) or {}
+    digest, shape = hashes.get(member), shapes.get(member)
+    if digest is None or shape is None:
+        from ..scripts.scene_overrides import shader_hash, shader_shape_hash
+        digest, shape = digest or shader_hash(text), shape or shader_shape_hash(text)
+    if member == "vertexshader":
+        return "%s:" % digest, (shape, "")
+    return ":%s" % digest, ("", shape)
 
 
 class _Slot:
@@ -47,13 +79,11 @@ class ObjectShaders:
 
     def program(self, index: int, ov: Any) -> Optional[ServerProgram]:
         """The program object ``index`` draws with now: None for the native draw. ``ov`` is its override."""
-        from ..world import resolved_override
-        resolved = resolved_override(ov)
-        if resolved.shader_key is None or resolved.shape_key is None:
+        keys = shader_keys(ov)
+        if keys is None:
             self.slots.pop(index, None)
             return None
-        text_key = "%s:%s" % resolved.shader_key
-        shape_key = resolved.shape_key
+        text_key, shape_key = keys
         cache = self.cache
         slot = self.slots.get(index)
         if slot is None or slot.shape_key != shape_key:

@@ -8,7 +8,8 @@ Script overrides (``world.overrides``) are applied through :func:`pyreborn3d.wor
 
 Server shaders (``Renderer(server_shaders=True)``, the app's ``--server-shaders``, off by default because it
 compiles server-supplied code with the user's GPU driver): an object whose overrides carry a vertex and a
-pixel shader is drawn through :class:`.server_shaders.ServerProgram` once :class:`.server_shaders.ShaderCache`
+pixel shader (or only one of them: the client's default stands in for the other) is drawn through
+:class:`.server_shaders.ServerProgram` once :class:`.server_shaders.ShaderCache`
 has compiled the pair, with a model matrix that INCLUDES the object's scale (the character's shader reads its
 pose index from it). Off, refused or still compiling: the client's own shading, and
 :func:`.server_shaders.native_scale` draws ``scale.x`` as 1 (the scripts smuggle a pose index through it,
@@ -649,11 +650,11 @@ class Renderer:
         eff = effective_object(obj, ov, pos, angle)
         if eff.overridden:
             self.overrides_applied += 1
-        if eff.pose_in_scale:
-            program = self._server_program(obj.index, ov)
+        if eff.pose_in_scale or (ov is not None and getattr(ov, "shaders", None)):
+            program = self._server_program(obj.index, ov)       # a pair, or one stage with the client's default
             if program is not None:
                 self._programs[obj.index] = program
-            else:
+            elif eff.pose_in_scale:
                 scale = native_scale(eff.scale, "vertex shader", False)
                 if scale != tuple(eff.scale):
                     eff.scale = scale
@@ -676,6 +677,8 @@ class Renderer:
         cache = self.shader_cache
         if cache is None:
             return "server shaders off"
+        if cache.disabled is not None:
+            return "server shaders off for this session (%s)" % cache.disabled
         return "server shaders on: %d compiled, %d refused, %d objects drawn" % (
             cache.stats.get("compiled", 0), cache.stats.get("refused", 0), self.server_draws)
 
