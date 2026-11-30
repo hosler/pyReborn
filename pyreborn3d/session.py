@@ -13,13 +13,20 @@ The session answers only what the server asks: the link library answers the
 mission-start commands itself; the TCP side answers nothing beyond the login
 and the file requests this session queues for assets the world names. Those
 requests are queued and sent a few at a time; nothing here blocks.
+
+Scripts: :meth:`Session3D.start_scripts` (after a successful :meth:`open`) builds the
+:class:`~pyreborn3d.scripts.runtime3d.ScriptRuntime3D` on this session (imported only then, so
+``import pyreborn3d`` stays light). From then on every text-channel message reaches the runtime
+before the world model trims it, the server flags reach its GS1/GS2 flag scopes (the 2D client
+does the same in game/callbacks/client_callbacks.py ``on_flag``), :meth:`step_scripts` runs it
+once per frame, and :meth:`close` detaches it.
 """
 from __future__ import annotations
 
 import time
 from collections import deque
 from itertools import islice
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated,
                                     Link3D, LinkState, LoginStep, Rejected, TextChannelMessage)
@@ -41,6 +48,16 @@ PACKET_SERVERLIST_CONNECTED = 190
 
 
 _usable_asset_name = usable_asset_name
+
+
+def script_flags(name: Any, value: Any) -> List[Tuple[str, str]]:
+    """The (name, value) pairs a received server flag gives the scripts' flag scopes.
+
+    The flag itself, as the wire named it. Nothing is renamed: the hosted 3D test server sends its clock as
+    ``serverr.serverr.=<epoch>,<hour>,<1200>,0`` (raw PLO_FLAGSET bytes, 2026-11-29) while its lighting
+    script reads ``serverr.g3dclock``; that is the server's naming, not a parse error here, and guessing
+    the intended name would be a server-specific hack."""
+    return [(str(name), str(value))]
 
 
 class Session3D:
@@ -84,6 +101,17 @@ class Session3D:
         self.textures_requested: List[str] = []
         self.textures_received: Set[str] = set()
         self.textures_refused: Set[str] = set()
+        # Server scripts (see the module docstring).
+        self.scripts: Any = None
+        self.scripts_error = ""
+        self.script_out: Any = None            # the last StepOutput
+        self.uplink_lines = 0                  # script uplink calls (sendtext, ...) produced
+        self.uplink_undelivered = 0            # ... of them with no TCP session to carry them
+        self.state_lines = 0                   # ... of them "g3dplayer" state lines
+        self.control_sends = 0                 # script poses sent as the control object's transform
+        self.flag_aliases = 0
+        self._flag_removers: List[Callable[[], None]] = []
+        self._shape_version = -1
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -139,7 +167,8 @@ class Session3D:
         self.note("tcp packet 190 (serverlist connected), %d bytes" % len(data))
 
     def close(self) -> None:
-        """Release the UDP socket and the TCP client. Safe to call twice."""
+        """Release the UDP socket and the TCP client (and the script runtime). Safe to call twice."""
+        self.stop_scripts()
         if self.transport is not None:
             try:
                 self.transport.close()
@@ -180,6 +209,8 @@ class Session3D:
         for ev in events:
             kind = type(ev).__name__
             self.event_counts[kind] = self.event_counts.get(kind, 0) + 1
+            if self.scripts is not None and isinstance(ev, TextChannelMessage):
+                self._feed_scripts(ev)                  # untrimmed, before the world trims it
             self.world.apply(ev)
             self._note_event(ev)
         self._pump_assets()
@@ -220,6 +251,130 @@ class Session3D:
                 if len(self._asset_seen) >= MAX_ASSET_NAMES:
                     break
                 self._want_asset(name)
+
+    # -- scripts --------------------------------------------------------------
+
+    def start_scripts(self) -> bool:
+        """Build the script runtime on this session (after :meth:`open`). False, with ``scripts_error``
+        set, when it could not be built; the session goes on without scripts."""
+        if self.scripts is not None:
+            return True
+        try:
+            from .scripts.runtime3d import ScriptRuntime3D
+            rt = ScriptRuntime3D(self)
+        except Exception as exc:       # a broken engine must not cost the session
+            self.scripts_error = clean_text("%s: %s" % (type(exc).__name__, exc), 200)
+            self.note("scripts unavailable: %s" % self.scripts_error)
+            return False
+        self.scripts = rt
+        self.world.overrides = rt.overrides
+        client = self.client
+        if client is not None:
+            for slot, fn in (("on_flag", self._on_flag), ("on_flag_del", self._on_flag_del)):
+                try:
+                    self._flag_removers.append(client.add_listener(slot, fn))
+                except Exception as exc:
+                    self.note("script flag listener %s failed: %s" % (slot, clean_text(exc, 100)))
+            for name, value in list((getattr(client, "global_flags", None) or {}).items()):
+                self._on_flag(name, value)              # flags that arrived during the login
+        self.note("scripts: %d weapon scripts loaded" % self.scripts_loaded)
+        return True
+
+    def stop_scripts(self) -> None:
+        rt, self.scripts = self.scripts, None
+        for remove in self._flag_removers:
+            try:
+                remove()
+            except Exception:
+                pass
+        self._flag_removers.clear()
+        self.world.overrides = None
+        if rt is not None:
+            try:
+                rt.close()
+            except Exception as exc:
+                self.note("script runtime close failed: %s" % clean_text(exc, 100))
+
+    @property
+    def scripts_loaded(self) -> int:
+        rt = self.scripts
+        if rt is None:
+            return 0
+        try:
+            return sum(len(v) for v in rt.gs2.vms.values())
+        except Exception:
+            return 0
+
+    def _on_flag(self, name: Any, value: Any) -> None:
+        rt = self.scripts
+        if rt is None:
+            return
+        for wire_name, wire_value in script_flags(name, value):
+            if wire_name != name:
+                self.flag_aliases += 1
+            rt.gs1.recv_flag(wire_name, wire_value)
+
+    def _on_flag_del(self, name: Any) -> None:
+        rt = self.scripts
+        if rt is not None:
+            for wire_name, _v in script_flags(name, ""):
+                rt.gs1.recv_flag_del(wire_name)
+
+    def _feed_scripts(self, ev: Any) -> None:
+        try:
+            self.scripts.on_text_message(ev)
+        except Exception as exc:       # one bad message must not stop the link pump
+            self.note("script text message failed: %s" % clean_text(exc, 200))
+
+    def step_scripts(self, now: float, dt: float, snapshot: Any = None) -> Any:
+        """One frame of the script runtime: returns its StepOutput (None without scripts). Shapes the scripts
+        name are queued like any server-named asset; uplink lines are counted."""
+        rt = self.scripts
+        if rt is None:
+            return None
+        out = rt.step(now, dt, snapshot)
+        self.script_out = out
+        ov = out.overrides
+        if ov.version != self._shape_version:
+            self._shape_version = ov.version
+            for entry in list(ov.objects.values()):
+                if entry.shape and len(self._asset_seen) < MAX_ASSET_NAMES:
+                    self._want_asset(entry.shape)
+        for line in out.uplink:
+            self.uplink_lines += 1
+            if not line.delivered:
+                self.uplink_undelivered += 1
+            if line.call == "sendtext" and len(line.fields) > 1 and line.fields[1].lower() == "g3dplayer":
+                self.state_lines += 1
+        return out
+
+    def send_script_control(self, out: Any) -> Optional[Tuple[Vec3, Vec3, float]]:
+        """Report the pose the scripts gave the control object: a Camera control object takes the committed
+        camera pose (``set_camera_transform``), a GameObject the position/rotation scripts wrote to it
+        (``set_transform``). Returns the (position, axis, angle) sent, None when there was nothing to send."""
+        link = self.link
+        world = self.world
+        if link is None or out is None:
+            return None
+        g = link.ghosts.get(link.control_index)
+        cls = g.class_name if g is not None else world.control_class
+        if cls == "Camera" and out.camera is not None:
+            axis, angle = out.camera.axis_angle()
+            pos = tuple(out.camera.position)
+            link.set_camera_transform(pos, tuple(axis), float(angle))
+        elif cls == "GameObject":
+            ov = out.overrides.object(world.control_index)
+            obj = world.control_object
+            if ov is None or obj is None or (ov.position is None and ov.euler is None):
+                return None
+            pos = ov.position if ov.position is not None else obj.position
+            axis, angle = ov.axis_angle() if ov.euler is not None else (obj.axis, obj.angle)
+            link.set_transform(tuple(pos), tuple(axis), float(angle))
+        else:
+            return None
+        self.control_sends += 1
+        world.set_own_transform(pos, tuple(axis), float(angle))  # type: ignore[arg-type]
+        return pos, tuple(axis), float(angle)  # type: ignore[return-value]
 
     # -- moving ---------------------------------------------------------------
 
@@ -299,6 +454,11 @@ class Session3D:
         self.assets_wanted.append(name)
         if self.client is not None:
             self._asset_queue.append(name)
+
+    def want_asset(self, name: str) -> None:
+        """Queue a file a script or layer names (the usual name checks and caps apply)."""
+        if isinstance(name, str):
+            self._want_asset(clean_text(name, 128))
 
     def want_textures(self, names: Iterable[str]) -> None:
         """Queue the textures a loaded shape names. The names come from inside a downloaded file, so

@@ -1,16 +1,25 @@
-"""Scripted input for ``--demo walk|orbit|chat``: drives an :class:`InputState` so a run needs no human.
+"""Scripted input for ``--demo walk|orbit|chat|script-walk``: drives the input so a run needs no human.
 
 Pure logic. ``drive`` is called once per frame with the time since the demo started; it sets held axes and, for
 ``chat``, plays a typing sequence through the same :class:`ChatEntry` the keyboard uses, returning the line when
 the entry submits it.
+
+``script-walk`` drives nothing of the built-in controller: :meth:`DemoScript.script_keys` gives the keys (Windows
+VK codes) the server's scripts see, through the same path the keyboard takes while scripts drive the control
+object. It holds "up" (walk ahead), then "up" with "right" (the walker turns right and keeps walking), then
+"up" again. The demo clock starts when scripts first drive the control object.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import FrozenSet, Optional
 
-from .controls import InputState
+from .controls import VK_RIGHT, VK_UP, InputState
 
-DEMOS = ("walk", "orbit", "chat")
+DEMOS = ("walk", "orbit", "chat", "script-walk")
+SCRIPT_DEMOS = ("script-walk",)
+#: script-walk: share of the demo spent walking ahead, then turning while walking; the rest walks ahead again.
+SCRIPT_WALK_AHEAD = 0.45
+SCRIPT_WALK_TURN = 0.75
 DEFAULT_SECONDS = 8.0
 WALK_TURN = 0.35            # of the turn-key rate: a wide circle
 ORBIT_TURN = 0.8
@@ -30,9 +39,23 @@ class DemoScript:
     def finished(self, t: float) -> bool:
         return t >= self.seconds
 
+    @property
+    def through_scripts(self) -> bool:
+        """The demo's input goes to the server's scripts, not to the built-in controller."""
+        return self.mode in SCRIPT_DEMOS
+
+    def script_keys(self, t: Optional[float]) -> FrozenSet[int]:
+        """The VK codes held at demo time ``t`` (None: the demo has not started)."""
+        if not self.through_scripts or t is None or t < 0 or self.finished(t):
+            return frozenset()
+        f = t / self.seconds
+        if SCRIPT_WALK_AHEAD <= f < SCRIPT_WALK_TURN:
+            return frozenset((VK_UP, VK_RIGHT))
+        return frozenset((VK_UP,))
+
     def drive(self, inp: InputState, t: float) -> Optional[str]:
         """Apply the script at demo time ``t``; returns a submitted chat line, else None."""
-        if self.finished(t):
+        if self.finished(t) or self.through_scripts:
             inp.release_all()
             return None
         if self.mode == "walk":

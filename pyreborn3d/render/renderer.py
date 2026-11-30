@@ -1,7 +1,18 @@
 """GL 3.3 core drawing of a :class:`pyreborn3d.world.World` with moderngl.
 
 The renderer owns GPU objects only; the world is read, never written. Per frame it uploads the
-chunks the world marked dirty, then draws sky, terrain, objects, labels and the HUD.
+chunks the world marked dirty, then draws sky, terrain, objects, labels, the script overlay and the HUD.
+
+Script overrides (``world.overrides``) are applied through :func:`pyreborn3d.world.effective_object` and
+:func:`pyreborn3d.world.effective_environment`, which validate every value again here.
+
+Server shaders (``Renderer(server_shaders=True)``, the app's ``--server-shaders``, off by default because it
+compiles server-supplied code with the user's GPU driver): an object whose overrides carry a vertex and a
+pixel shader is drawn through :class:`.server_shaders.ServerProgram` once :class:`.server_shaders.ShaderCache`
+has compiled the pair, with a model matrix that INCLUDES the object's scale (the character's shader reads its
+pose index from it). Off, refused or still compiling: the client's own shading, and
+:func:`.server_shaders.native_scale` draws ``scale.x`` as 1 (the scripts smuggle a pose index through it,
+hosted-server-scripts.md section 2.5), counted in ``pose_scales_ignored``, so the model is not stretched.
 """
 from __future__ import annotations
 
@@ -17,9 +28,14 @@ from . import space
 from .. import figure
 from ..controls import HOLE, MISSING, OUTSIDE, sample_terrain
 from .gpu_assets import GpuAssets
+from .object_shaders import ObjectShaders
+from .server_shaders import DrawState, ServerProgram, ShaderCache, native_scale
 from .sky_box import SKY_FACES, build_sky_faces
 from ..content.assets import AssetStore
 from ..sanitize import clamp_floats, clean_text, finite
+from ..world import (DEFAULT_AMBIENT, DEFAULT_LIGHT_TO, DEFAULT_SKY_RGB, DEFAULT_VISIBLE_DISTANCE,
+                     EffectiveEnvironment, EffectiveObject, effective_environment, effective_object,
+                     resolved_override)
 from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, shape_color
 from .terrain_mesh import TEXTURE_SQUARES, build_chunk_mesh, textured_groups, with_neighbours
 from .text import render_block, render_text
@@ -29,14 +45,11 @@ SHADOW_RADIUS = 0.38
 SHADOW_RGBA = (0.0, 0.0, 0.0, 0.42)
 SHADOW_LIFT = 0.03
 SHADOW_SEGMENTS = 24
-DEFAULT_SKY = (0.55, 0.70, 0.90)
-DEFAULT_VISIBLE_DISTANCE = 1000.0
-#: The real client starts fog at this share of the visible distance; ours begins gradually.
-FOG_END_SHARE = 0.85
-FOG_START_SHARE = 0.35
-#: Direction TOWARD the one fixed light (south-west, well above the horizon).
-LIGHT_TO = (-0.62, -0.48, 0.42)
-AMBIENT = 0.30
+#: Sky, fog and light defaults live in pyreborn3d.world (effective_environment); the names stay here too.
+DEFAULT_SKY = DEFAULT_SKY_RGB
+#: Direction TOWARD the one fixed light (south-west, well above the horizon), and the ambient share.
+LIGHT_TO = DEFAULT_LIGHT_TO
+AMBIENT = DEFAULT_AMBIENT
 LABEL_MAX_DISTANCE = 700.0
 LABEL_TEXT_SIZE = 24
 CHAT_TEXT_SIZE = 22
@@ -66,13 +79,13 @@ void main() {
 """
 _LIT_FRAG = """
 #version 330
-uniform vec3 u_light; uniform float u_ambient; uniform vec3 u_cam; uniform vec3 u_tint;
+uniform vec3 u_light; uniform vec3 u_ambient_rgb; uniform vec3 u_sun_rgb; uniform vec3 u_cam; uniform vec3 u_tint;
 uniform vec3 u_fog_color; uniform vec2 u_fog_range;
 in vec3 v_normal; in vec3 v_color; in vec3 v_world;
 out vec4 f_color;
 void main() {
     float d = max(dot(normalize(v_normal), u_light), 0.0);
-    vec3 rgb = v_color * u_tint * (u_ambient + (1.0 - u_ambient) * d);
+    vec3 rgb = v_color * u_tint * (u_ambient_rgb + u_sun_rgb * d);
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(rgb, u_fog_color, f), 1.0);
 }
@@ -114,7 +127,7 @@ void main() { v_world = in_pos; v_normal = in_normal; v_w = in_w; gl_Position = 
 """
 _TERRAIN_FRAG = """
 #version 330
-uniform vec3 u_light; uniform float u_ambient; uniform vec3 u_cam; uniform float u_uv_scale;
+uniform vec3 u_light; uniform vec3 u_ambient_rgb; uniform vec3 u_sun_rgb; uniform vec3 u_cam; uniform float u_uv_scale;
 uniform sampler2D u_tex_a; uniform sampler2D u_tex_b;
 uniform vec3 u_fog_color; uniform vec2 u_fog_range;
 in vec3 v_normal; in vec3 v_world; in float v_w; out vec4 f_color;
@@ -122,7 +135,7 @@ void main() {
     vec2 uv = v_world.xy * u_uv_scale;       // image rows run toward +y
     vec3 rgb = mix(texture(u_tex_b, uv).rgb, texture(u_tex_a, uv).rgb, v_w);
     float d = max(dot(normalize(v_normal), u_light), 0.0);
-    rgb *= u_ambient + (1.0 - u_ambient) * d;
+    rgb *= u_ambient_rgb + u_sun_rgb * d;
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(rgb, u_fog_color, f), 1.0);
 }
@@ -140,7 +153,7 @@ void main() {
 """
 _SHAPE_FRAG = """
 #version 330
-uniform vec3 u_light; uniform float u_ambient; uniform float u_lit; uniform vec3 u_cam;
+uniform vec3 u_light; uniform vec3 u_ambient_rgb; uniform vec3 u_sun_rgb; uniform float u_lit; uniform vec3 u_cam;
 uniform vec3 u_color; uniform float u_use_tex; uniform sampler2D u_tex;
 uniform vec3 u_fog_color; uniform vec2 u_fog_range;
 in vec3 v_normal; in vec2 v_uv; in vec3 v_world;
@@ -155,7 +168,7 @@ void main() {
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) n = -n;         // shapes are drawn two-sided
     float d = max(dot(n, u_light), 0.0);
-    float shade = u_lit > 0.5 ? (u_ambient + (1.0 - u_ambient) * d) : 0.25;
+    vec3 shade = u_lit > 0.5 ? (u_ambient_rgb + u_sun_rgb * d) : vec3(0.25);
     float f = clamp((length(v_world - u_cam) - u_fog_range.x) / (u_fog_range.y - u_fog_range.x), 0.0, 1.0);
     f_color = vec4(mix(base.rgb * shade, u_fog_color, f), 1.0);
 }
@@ -235,6 +248,40 @@ class SceneView:
     box_unit: float = 0.0
     chat_lines: Sequence[str] = ()
     entry_line: str = ""
+
+
+def select_visible(objects: Any, poses: Dict[int, Any], overrides: Dict[int, Any], hide_index: int,
+                   eye: Sequence[float], limit: int) -> List[Any]:
+    """The nearest ``limit`` visible GameObjects with finite positions, nearest first.
+
+    ``poses`` are the app's drawn poses, ``overrides`` the script overrides by ghost index. Per object only
+    the script's ``visible`` flag and position are read, from the override's resolved values (cached per
+    version, :func:`pyreborn3d.world.resolved_override`); nothing else of an override is resolved for an object
+    that does not survive the cut."""
+    objs: List[Any] = []
+    where: List[Any] = []
+    for o in objects:
+        if o.class_name != "GameObject" or o.index == hide_index:
+            continue
+        ov = overrides.get(o.index)
+        shown = pos = None
+        if ov is not None:
+            r = resolved_override(ov)
+            shown, pos = r.visible, r.position
+        if shown is False or (shown is None and o.flags & FLAG_HIDDEN):
+            continue
+        if pos is None:
+            pose = poses.get(o.index)
+            pos = pose[0] if pose is not None else o.position
+        objs.append(o)
+        where.append(pos)
+    if not objs:
+        return objs
+    arr = np.asarray(where, dtype=np.float64)
+    d2 = ((arr - eye) ** 2).sum(axis=1)
+    d2[~np.isfinite(d2)] = np.inf
+    order = np.argsort(d2, kind="stable")[:limit]
+    return [objs[i] for i in order if np.isfinite(d2[i])]
 
 
 def _set(prog: moderngl.Program, name: str, value: Any) -> None:
@@ -323,9 +370,20 @@ def _parts_mesh(parts: Sequence[Any]) -> Tuple[np.ndarray, np.ndarray]:
     return np.array(verts, dtype=np.float32), np.array(idx, dtype=np.uint16)
 
 
+class _OnePart:
+    """A shape of one part (the native fallback for a part a server program could not draw)."""
+
+    def __init__(self, part: Any) -> None:
+        self.parts = (part,)
+
+
 class Renderer:
-    def __init__(self, ctx: moderngl.Context, assets: Optional[AssetStore] = None) -> None:
+    def __init__(self, ctx: moderngl.Context, assets: Optional[AssetStore] = None,
+                 server_shaders: bool = False) -> None:
         self.ctx = ctx
+        #: compiled server shader pairs; None while server shaders are off (the default)
+        self.shader_cache: Optional[ShaderCache] = ShaderCache(ctx) if server_shaders else None
+        self.object_shaders: Optional[ObjectShaders] = ObjectShaders(self.shader_cache) if server_shaders else None
         self.lit = ctx.program(vertex_shader=_LIT_VERT, fragment_shader=_LIT_FRAG)
         self.label = ctx.program(vertex_shader=_LABEL_VERT, fragment_shader=_TEXT_FRAG)
         self.overlay = ctx.program(vertex_shader=_OVERLAY_VERT, fragment_shader=_TEXT_FRAG)
@@ -369,6 +427,21 @@ class Renderer:
         self.labels_drawn = 0
         self.objects_drawn = 0
         self.draw_calls = 0
+        self._effs: Dict[int, Tuple[Any, EffectiveObject]] = {}
+        self._overrides: Any = None
+        self.environment: Optional[EffectiveEnvironment] = None
+        self._programs: Dict[int, ServerProgram] = {}     # this frame: objects drawn by a server program
+        self._view_m = np.identity(4)
+        self._proj_m = np.identity(4)
+        self._eye = (0.0, 0.0, 0.0)
+        self.pose_scales_ignored = 0
+        self.server_draws = 0
+        self.overrides_applied = 0
+        # the script overlay: one RGBA texture, uploaded only when it changed
+        self._overlay_tex: Optional[moderngl.Texture] = None
+        self._overlay_size = (0, 0)
+        self.overlay_visible = False
+        self.overlay_uploads = 0
 
     # -- terrain upload -------------------------------------------------------
 
@@ -444,9 +517,20 @@ class Renderer:
         aspect = width / max(height, 1)
         camera.fov_degrees = float(max(0, min(179, world.field_of_view)))
         self.gpu.update()
-        horizon, zenith, distance = sky_colors(world.sky)
+        self._effs = {}
+        self._overrides = getattr(world, "overrides", None)
+        self.pose_scales_ignored = 0
+        self.overrides_applied = 0
+        self.server_draws = 0
+        self._programs = {}
+        if self.shader_cache is not None:
+            self.shader_cache.begin_frame()
+        env = self.environment = effective_environment(world.sky, world.sun, self._overrides)
+        horizon, zenith = env.horizon, env.zenith
         vp = camera.view_projection(aspect)
         eye = camera.eye
+        self._view_m, self._proj_m = camera.view_matrix(), camera.projection(aspect)
+        self._eye = tuple(float(v) for v in eye)
         self._eye_xy = (float(eye[0]), float(eye[1]))
 
         fbo.use()
@@ -460,18 +544,13 @@ class Renderer:
                           ("u_horizon", horizon), ("u_zenith", zenith), ("u_tan", (tan_x, tan_x / aspect))):
             _set(self.sky, name, tuple(float(v) for v in val))
         self.sky_vao.render(moderngl.TRIANGLES)
-        self._draw_sky_box(world.sky, camera, aspect, horizon)
+        if env.sky_textures:
+            self._draw_sky_box(world.sky, camera, aspect, horizon)
 
         ctx.enable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
-        fog_end = distance * FOG_END_SHARE
-        for name, val in (("u_light", tuple(space.normalize(np.array(LIGHT_TO)))), ("u_ambient", AMBIENT),
-                          ("u_cam", tuple(float(v) for v in eye)), ("u_fog_color", horizon),
-                          ("u_fog_range", (fog_end * FOG_START_SHARE, fog_end))):
-            _set(self.lit, name, val)
-        for name, val in (("u_light", tuple(space.normalize(np.array(LIGHT_TO)))), ("u_ambient", AMBIENT),
-                          ("u_cam", tuple(float(v) for v in eye)), ("u_fog_color", horizon),
-                          ("u_fog_range", (fog_end * FOG_START_SHARE, fog_end))):
-            _set(self.shape_prog, name, val)
+        for prog in (self.lit, self.shape_prog):
+            for name, val in self._light_uniforms(env, eye):
+                _set(prog, name, val)
         _set(self.shape_prog, "u_vp", space.gl_bytes(vp))
         _set(self.shape_prog, "u_tex", 0)
         _set(self.skybox, "u_tex", 0)
@@ -483,7 +562,7 @@ class Renderer:
         _set(self.lit, "u_tint", (1.0, 1.0, 1.0))
         for mesh in self.chunks.values():
             mesh.vao.render(moderngl.TRIANGLES)
-        self._draw_textured_terrain(world, eye, horizon, fog_end, vp)
+        self._draw_textured_terrain(world, eye, env, vp)
 
         objects = self._visible_objects(world, eye)
         self._draw_shadows(world, objects, vp)
@@ -494,20 +573,27 @@ class Renderer:
         ctx.depth_mask = False
         self._draw_labels(objects, vp, eye, size, camera.near)
         ctx.disable(moderngl.DEPTH_TEST)
+        self._draw_overlay(size)
         self._draw_hud(hud_lines, size)
         self._draw_chat_panels(self._view, size)
         ctx.depth_mask = True
 
-    def _draw_textured_terrain(self, world: Any, eye: np.ndarray, fog: Tuple[float, float, float], fog_end: float,
-                               vp: np.ndarray) -> None:
+    @staticmethod
+    def _light_uniforms(env: EffectiveEnvironment, eye: np.ndarray) -> List[Tuple[str, Any]]:
+        """The lighting and fog uniforms every lit program shares, from the frame's environment."""
+        return [("u_light", tuple(float(v) for v in env.light_to)),
+                ("u_ambient_rgb", tuple(float(v) for v in env.ambient_rgb)),
+                ("u_sun_rgb", tuple(float(v) for v in env.sun_rgb)),
+                ("u_cam", tuple(float(v) for v in eye)), ("u_fog_color", tuple(float(v) for v in env.horizon)),
+                ("u_fog_range", (float(env.fog_start), float(env.fog_end)))]
+
+    def _draw_textured_terrain(self, world: Any, eye: np.ndarray, env: EffectiveEnvironment, vp: np.ndarray) -> None:
         if not self.chunk_groups:
             return
         prog = self.terrain_prog
         sq = float(world.terrain.square_size or 1)
-        for name, val in (("u_light", tuple(space.normalize(np.array(LIGHT_TO)))), ("u_ambient", AMBIENT),
-                          ("u_cam", tuple(float(v) for v in eye)), ("u_fog_color", fog),
-                          ("u_fog_range", (fog_end * FOG_START_SHARE, fog_end)),
-                          ("u_uv_scale", 1.0 / (TEXTURE_SQUARES * sq)), ("u_tex_a", 0), ("u_tex_b", 1)):
+        extra = [("u_uv_scale", 1.0 / (TEXTURE_SQUARES * sq)), ("u_tex_a", 0), ("u_tex_b", 1)]
+        for name, val in self._light_uniforms(env, eye) + extra:
             _set(prog, name, val)
         _set(prog, "u_vp", space.gl_bytes(vp))
         names = self._material_names
@@ -544,27 +630,66 @@ class Renderer:
             self._sky_vaos[i].render(moderngl.TRIANGLES)
 
     def _visible_objects(self, world: Any, eye: np.ndarray) -> List[Any]:
-        """The nearest MAX_OBJECTS visible GameObjects with finite positions, nearest first."""
-        hide = self._view.hide_index
-        objs = [o for o in world.objects.values()
-                if o.class_name == "GameObject" and not o.flags & FLAG_HIDDEN and o.index != hide]
-        if not objs:
-            return objs
-        pos = np.asarray([self._pose(o)[0] for o in objs], dtype=np.float64)
-        d2 = ((pos - eye) ** 2).sum(axis=1)
-        d2[~np.isfinite(d2)] = np.inf
-        order = np.argsort(d2, kind="stable")[:MAX_OBJECTS]
-        return [objs[i] for i in order if np.isfinite(d2[i])]
+        """The nearest MAX_OBJECTS visible GameObjects with finite positions, nearest first. A script's
+        ``visible`` wins over the ghost's hidden flag while it is set. Only the values the cut needs are
+        resolved here (:func:`select_visible`); the full override is resolved later, for the survivors."""
+        store = self._overrides
+        overrides = store.objects if store is not None and getattr(store, "objects", None) else {}
+        return select_visible(world.objects.values(), self._view.poses, overrides, self._view.hide_index, eye,
+                              MAX_OBJECTS)
+
+    def _eff(self, obj: Any) -> EffectiveObject:
+        """``obj`` as drawn this frame: the app's pose (glide) with the script overrides on top, validated."""
+        hit = self._effs.get(obj.index)
+        if hit is not None and hit[0] is obj:
+            return hit[1]
+        pos, angle = self._view.poses.get(obj.index, (obj.position, obj.angle))
+        store = self._overrides
+        ov = store.objects.get(obj.index) if store is not None and getattr(store, "objects", None) else None
+        eff = effective_object(obj, ov, pos, angle)
+        if eff.overridden:
+            self.overrides_applied += 1
+        if eff.pose_in_scale:
+            program = self._server_program(obj.index, ov)
+            if program is not None:
+                self._programs[obj.index] = program
+            else:
+                scale = native_scale(eff.scale, "vertex shader", False)
+                if scale != tuple(eff.scale):
+                    eff.scale = scale
+                    self.pose_scales_ignored += 1
+        self._effs[obj.index] = (obj, eff)
+        return eff
+
+    def _server_program(self, index: int, ov: Any) -> Optional[ServerProgram]:
+        """The compiled program for an object's shader pair; None when off, refused, or not compiled yet. The
+        keys are the override's stored hashes (no shader text is hashed per frame) and the object keeps its
+        last good program while newer text of the same shape waits (:class:`.object_shaders.ObjectShaders`)."""
+        slots = self.object_shaders
+        if slots is None:
+            return None
+        return slots.program(index, ov)
+
+    @property
+    def shader_status(self) -> str:
+        """One HUD line: are server shaders on, how many programs are compiled and refused."""
+        cache = self.shader_cache
+        if cache is None:
+            return "server shaders off"
+        return "server shaders on: %d compiled, %d refused, %d objects drawn" % (
+            cache.stats.get("compiled", 0), cache.stats.get("refused", 0), self.server_draws)
 
     def _pose(self, obj: Any) -> Tuple[Tuple[float, float, float], float]:
-        return self._view.poses.get(obj.index, (obj.position, obj.angle))
+        eff = self._eff(obj)
+        return eff.position, eff.angle
 
     def _box_geometry(self, obj: Any) -> Tuple[Tuple[float, float, float], float, float]:
         """(scale, z lift, half height) of the box drawn for ``obj`` when it has no shape."""
         unit = self._view.box_unit
-        if any(obj.scale) or unit <= 0:
-            sz = obj.scale[2] if any(obj.scale) else 1.0
-            return obj.scale, 0.0, BOX_EXTENT * sz / 2.0
+        scale = self._eff(obj).scale
+        if any(scale) or unit <= 0:
+            sz = scale[2] if any(scale) else 1.0
+            return scale, 0.0, BOX_EXTENT * sz / 2.0
         k = unit / BOX_EXTENT
         lift = unit / 2.0 if obj.nickname else 0.0    # a player's origin is at its feet
         return (k, k, k), lift, lift + unit / 2.0
@@ -575,7 +700,8 @@ class Renderer:
     def _draw_shadows(self, world: Any, objects: List[Any], vp: np.ndarray) -> None:
         """A dark translucent disc on the ground under every player, so feet contact and movement read."""
         unit = self._view.box_unit
-        players = [o for o in objects if self._is_player(o)] if unit > 0 else []
+        players = [o for o in objects if self._eff(o).shadow is not False
+                   and (self._is_player(o) or self._eff(o).shadow)] if unit > 0 else []
         if not players:
             return
         ctx = self.ctx
@@ -624,7 +750,7 @@ class Renderer:
         full, far = self._figure_meshes(self._view.box_unit)
         self.ctx.disable(moderngl.BLEND)
         _set(self.fig, "u_vp", self._vp_bytes)
-        for name in ("u_light", "u_ambient", "u_cam", "u_fog_color", "u_fog_range"):
+        for name in ("u_light", "u_ambient_rgb", "u_sun_rgb", "u_cam", "u_fog_color", "u_fog_range"):
             if name in self.lit:
                 _set(self.fig, name, self.lit[name].value)
         _set(self.fig, "u_tint", (1.0, 1.0, 1.0))
@@ -636,34 +762,44 @@ class Renderer:
         self.objects_drawn = 0
         self.shapes_drawn = 0
         self.draw_calls = 0
-        lit = 1.0 if world.sun is not None else 0.0
+        env = self.environment
+        lit = 1.0 if (env.lit if env is not None else world.sun is not None) else 0.0
         started = time.perf_counter()
         rows: List[Tuple[float, ...]] = []
         figures_ok = self._view.box_unit > 0 and MAX_DRAW_CALLS >= 2
         for obj in objects:
             if time.perf_counter() - started > OBJECT_TIME_BUDGET_S or self.draw_calls >= MAX_DRAW_CALLS:
                 break                 # the nearest objects are first: the rest wait for a cheaper frame
-            pos, angle = self._pose(obj)
+            eff = self._eff(obj)
+            pos, angle, axis, scale, shape_name = eff.position, eff.angle, eff.axis, eff.scale, eff.shape
             own = obj.index == world.control_index
-            if figures_ok and self._is_player(obj) and not any(obj.scale) and not obj.shape:
+            if figures_ok and self._is_player(obj) and not any(scale) and not shape_name:
                 if not (all(math.isfinite(v) for v in pos) and math.isfinite(angle)):
                     continue
-                rows.append((*pos, angle, *(OWN_COLOR if own else shape_color(obj.shape or obj.name))))
+                rows.append((*pos, angle, *(OWN_COLOR if own else shape_color(shape_name or obj.name))))
                 self.objects_drawn += 1
                 continue
-            model = space.model_matrix(pos, obj.axis, angle, obj.scale)
-            normal = space.normal_matrix(obj.axis, angle, obj.scale)
+            model = space.model_matrix(pos, axis, angle, scale)
+            normal = space.normal_matrix(axis, angle, scale)
             if not (np.isfinite(model).all() and np.isfinite(normal).all()):
                 continue    # never let a non-finite value reach a matrix
-            shape = self.gpu.shape(obj.shape) if obj.shape else None
+            shape = self.gpu.shape(shape_name) if shape_name else None
+            program = self._programs.get(obj.index)
+            if shape is not None and program is not None and self.draw_calls + len(shape.parts) <= MAX_DRAW_CALLS:
+                self._draw_shape_server(shape, program, model, normal, lit)
+                self.draw_calls += len(shape.parts)
+                self.shapes_drawn += 1
+                self.objects_drawn += 1
+                self.server_draws += 1
+                continue
             if shape is not None and self.draw_calls + len(shape.parts) <= MAX_DRAW_CALLS:
                 self._draw_shape(shape, model, normal, lit)
                 self.draw_calls += len(shape.parts)
                 self.shapes_drawn += 1
                 self.objects_drawn += 1
                 continue
-            color = OWN_COLOR if own else shape_color(obj.shape or obj.name)
-            if (self._is_player(obj) and figures_ok and not any(obj.scale)
+            color = OWN_COLOR if own else shape_color(shape_name or obj.name)
+            if (self._is_player(obj) and figures_ok and not any(scale)
                     and self.draw_calls + 2 <= MAX_DRAW_CALLS):
                 rows.append((*pos, angle, *color))       # a shape that is not ready or too big: the stand-in
                 self.objects_drawn += 1
@@ -671,8 +807,8 @@ class Renderer:
             if self.draw_calls + 1 > MAX_DRAW_CALLS:
                 continue
             bscale, lift, _half = self._box_geometry(obj)
-            model = space.model_matrix((pos[0], pos[1], pos[2] + lift), obj.axis, angle, bscale)
-            normal = space.normal_matrix(obj.axis, angle, bscale)
+            model = space.model_matrix((pos[0], pos[1], pos[2] + lift), axis, angle, bscale)
+            normal = space.normal_matrix(axis, angle, bscale)
             _set(self.lit, "u_model", space.gl_bytes(model))
             _set(self.lit, "u_normal", space.gl_bytes(normal))
             _set(self.lit, "u_tint", color)
@@ -681,6 +817,30 @@ class Renderer:
             self.objects_drawn += 1
         if rows:
             self._draw_figures(rows)
+
+    def _draw_shape_server(self, shape: Any, program: ServerProgram, model: np.ndarray, normal: np.ndarray,
+                           lit: float) -> None:
+        """Every part through the server program (model includes the scale); a part it cannot draw goes the
+        native way with ``scale.x`` as 1."""
+        state = DrawState(model=model, view=self._view_m, projection=self._proj_m, camera_position=self._eye)
+        native = None
+        self.ctx.disable(moderngl.CULL_FACE)
+        for part in shape.parts:
+            tex = self.gpu.texture(part.texture) if part.texture else None
+            if tex is not None:
+                tex.repeat_x = tex.repeat_y = True
+            state.color = (*part.color[:3], 1.0)
+            if program.draw_part(part, state, tex, None):
+                continue
+            if native is None:
+                fixed = model.copy()
+                col = fixed[:3, 0]
+                length = float(np.linalg.norm(col))
+                if length > 1e-9:
+                    fixed[:3, 0] = col / length        # scale.x 1, like native_scale
+                native = fixed
+            self._draw_shape(_OnePart(part), native, normal, lit)
+        self.ctx.enable(moderngl.CULL_FACE)
 
     def _draw_shape(self, shape: Any, model: np.ndarray, normal: np.ndarray, lit: float) -> None:
         prog = self.shape_prog
@@ -743,6 +903,42 @@ class Renderer:
         self.labels_drawn += 1
         return y_offset + h
 
+    # -- the script overlay -----------------------------------------------------
+
+    def update_overlay(self, frame: Any, size: Tuple[int, int]) -> bool:
+        """Take one :class:`~pyreborn3d.scripts.overlay.OverlayFrame`. The texture is (re)uploaded only when
+        ``frame.changed`` carries pixels of exactly ``size`` (RGBA, top row first); an invisible frame hides
+        the quad. Returns True when it uploaded."""
+        if frame is None:
+            return False
+        self.overlay_visible = bool(getattr(frame, "visible", False))
+        pixels = getattr(frame, "pixels", None)
+        if not (getattr(frame, "changed", False) and self.overlay_visible and pixels):
+            return False
+        w, h = int(size[0]), int(size[1])
+        if w <= 0 or h <= 0 or len(pixels) != w * h * 4:
+            self.overlay_visible = False         # a size mismatch (a resize in flight) shows nothing this frame
+            return False
+        if self._overlay_tex is None or self._overlay_size != (w, h):
+            if self._overlay_tex is not None:
+                self._overlay_tex.release()
+            self._overlay_tex = self.ctx.texture((w, h), 4, pixels)
+            self._overlay_tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._overlay_size = (w, h)
+        else:
+            self._overlay_tex.write(pixels)
+        self.overlay_uploads += 1
+        return True
+
+    def _draw_overlay(self, size: Tuple[int, int]) -> None:
+        """One blended full-window quad, after the scene and before the HUD; nothing when not visible."""
+        if not self.overlay_visible or self._overlay_tex is None:
+            return
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
+        w, h = self._overlay_size
+        self._blit_panel(self._overlay_tex, w, h, 0.0, 0.0, size)
+
     def _draw_hud(self, lines: Sequence[str], size: Tuple[int, int]) -> None:
         if not lines:
             return
@@ -795,6 +991,13 @@ class Renderer:
             self._panel.pop("chat")[1][0].release()
 
     def release(self) -> None:
+        if self.shader_cache is not None:
+            self.shader_cache.release()
+            self.shader_cache = None
+            self.object_shaders = None
+        if self._overlay_tex is not None:
+            self._overlay_tex.release()
+            self._overlay_tex = None
         for _key, (tex, _w, _h) in self._panel.values():
             tex.release()
         self._panel.clear()

@@ -4,6 +4,14 @@ Pure Python, no graphics imports: a renderer reads this model and registers a
 listener (:meth:`World.add_listener`) to learn what changed. The model keeps
 its own copies of everything the link hands over, so a later link update never
 mutates a value a renderer is holding.
+
+Script overrides: when server scripts run, :attr:`World.overrides` holds their
+:class:`~pyreborn3d.scripts.scene_overrides.SceneOverrides`. A written member wins over the
+ghost's value for as long as it is set (:func:`effective_object`); the entry is dropped when the
+ghost is deleted and when a ghost index is created again (index reuse), so a new object never
+inherits another's pose. Sky and Sun writes feed the client's own lighting through
+:func:`effective_environment`. Both functions validate every value again (they are the renderer's
+boundary): non-finite numbers fall back to the ghost or default value, magnitudes are clamped.
 """
 from __future__ import annotations
 
@@ -17,6 +25,8 @@ from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Di
 from reborn_protocol.link3d.objects import (CameraState, GameObjectState, SkyState, SunState, TerrainBlockState,
                                             WaterBlockState)
 from reborn_protocol.link3d.terrain import HEIGHT_UNITS_PER_METRE, TerrainChunk
+
+import math
 
 from . import sanitize
 from .sanitize import clean_text
@@ -152,6 +162,9 @@ class World:
         self.materials: List[str] = []    # from a "setmaterials" text message
         self.commands: Deque[RemoteCommand] = deque(maxlen=HISTORY)
         self.text_messages: Deque[Any] = deque(maxlen=HISTORY)
+        #: The scripts' SceneOverrides (None without a script runtime); see the module docstring.
+        self.overrides: Any = None
+        self.overrides_dropped = 0
         self._listeners: List[Callable[[WorldChange], None]] = []
 
     # -- listeners ------------------------------------------------------------
@@ -164,6 +177,15 @@ class World:
             if fn in self._listeners:
                 self._listeners.remove(fn)
         return remove
+
+    def _drop_override(self, index: int) -> None:
+        """Forget what scripts wrote to ghost ``index`` (deleted, or the index is a new object now)."""
+        store = self.overrides
+        objects = getattr(store, "objects", None)
+        if not objects or index not in objects:
+            return
+        store.prune([i for i in objects if i != index])   # prune keeps the store's text accounting right
+        self.overrides_dropped += 1
 
     def _notify(self, kind: str, key: Any = None) -> None:
         change = WorldChange(kind, key)
@@ -257,6 +279,8 @@ class World:
             if obj is None or obj.class_name != cls:
                 obj = self.objects[ev.index] = WorldObject(ev.index, cls)
                 created = True
+            if created:
+                self._drop_override(ev.index)       # a new ghost on this index: nothing carries over
             obj.load(st)
             self._notify("object_created" if created else "object_updated", ev.index)
         elif cls == "Sun" and isinstance(st, SunState):
@@ -279,10 +303,14 @@ class World:
             obj = self.objects.get(ev.index)
             if obj is None or obj.class_name != cls:
                 obj = self.objects[ev.index] = WorldObject(ev.index, cls)
+                created = True
+            if created:
+                self._drop_override(ev.index)
             obj.raw_bit_length = ev.bit_length
             self._notify("object_created" if created else "object_updated", ev.index)
 
     def _apply_delete(self, index: int) -> None:
+        self._drop_override(index)
         cls = self.class_by_ghost.pop(index, "")
         self.objects.pop(index, None)
         self.water.pop(index, None)
@@ -296,3 +324,241 @@ class World:
         elif cls == "Sky":
             self.sky = None
         self._notify("object_deleted", index)
+
+
+# -- script overrides, resolved and validated (the renderer's boundary) ---------------------------------------
+
+#: A scale component smaller than this (in magnitude) counts as zero; larger than SCALE_LIMIT is clamped.
+_TINY = 1e-6
+
+
+def _vec(value: Any, limit: float) -> Optional[Vec3]:
+    try:
+        out = tuple(float(c) for c in value[:3])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(out) != 3 or not all(math.isfinite(c) for c in out):
+        return None
+    return tuple(max(-limit, min(limit, c)) for c in out)  # type: ignore[return-value]
+
+
+def _unit_rgb(value: Any) -> Optional[Tuple[float, float, float]]:
+    try:
+        out = tuple(float(c) for c in value[:3])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if len(out) != 3 or not all(math.isfinite(c) for c in out):
+        return None
+    return tuple(min(max(c, 0.0), 1.0) for c in out)  # type: ignore[return-value]
+
+
+@dataclass
+class EffectiveObject:
+    """What to draw for one object this frame: the ghost's values with the script overrides on top.
+
+    ``axis``/``angle`` are in the engine's sense (see :mod:`pyreborn3d.render.space`). ``visible`` and
+    ``shadow`` are None when no script said. ``pose_in_scale``: a script assigned a vertex shader, so
+    ``scale.x`` may carry a pose index meant for that shader rather than a stretch.
+    """
+
+    position: Vec3
+    axis: Vec3
+    angle: float
+    scale: Vec3
+    shape: str
+    visible: Optional[bool] = None
+    shadow: Optional[bool] = None
+    overridden: bool = False
+    pose_in_scale: bool = False
+
+
+class ResolvedOverride:
+    """The validated values of one object override, resolved once per override version.
+
+    ``position``, ``axis``/``angle``, ``scale`` and ``shape`` are None when the override does not carry a usable
+    value (the ghost's own stays). ``shader_key``/``shape_key`` are the (vertex, pixel) content and shape hashes
+    of its shader pair, None without a pair; they come from the override's stored hashes, never from the text.
+    """
+
+    __slots__ = ("version", "position", "axis", "angle", "scale", "shape", "visible", "shadow", "pose_in_scale",
+                 "shader_key", "shape_key")
+
+    def __init__(self, ov: Any) -> None:
+        self.version = getattr(ov, "version", None)
+        self.position: Optional[Vec3] = _vec(ov.position, sanitize.POSITION_LIMIT) if ov.position is not None else None
+        self.axis: Optional[Vec3] = None
+        self.angle = 0.0
+        if ov.euler is not None:
+            e = _vec(ov.euler, 4.0 * math.pi)
+            if e is not None:
+                from .scripts.scene_overrides import euler_to_axis_angle
+                axis, a = euler_to_axis_angle(*e)
+                if all(math.isfinite(c) for c in axis) and math.isfinite(a):
+                    self.axis, self.angle = tuple(axis), float(a)  # type: ignore[assignment]
+        self.scale: Optional[Vec3] = None
+        if ov.scale is not None:
+            sc = _vec(ov.scale, sanitize.SCALE_LIMIT)
+            if sc is not None:
+                # (0, 0, 0) is the wire's "unset"; a written zero component would make a degenerate matrix
+                self.scale = tuple(c if abs(c) > _TINY else _TINY for c in sc)  # type: ignore[assignment]
+        self.shape: Optional[str] = None
+        if ov.shape is not None and isinstance(ov.shape, str):
+            name = ov.shape.strip()
+            if name == "" or (len(name) <= sanitize.NAME_MAX and sanitize.usable_asset_name(name)):
+                self.shape = name
+        self.visible: Optional[bool] = ov.visible if isinstance(ov.visible, bool) else None
+        self.shadow: Optional[bool] = ov.shadow if isinstance(ov.shadow, bool) else None
+        shaders = getattr(ov, "shaders", None) or {}
+        vs, ps = shaders.get("vertexshader", ""), shaders.get("pixelshader", "")
+        self.pose_in_scale = bool(str(vs or "").strip())
+        self.shader_key = self.shape_key = None
+        if isinstance(vs, str) and vs.strip() and isinstance(ps, str) and ps.strip():
+            from .scripts.scene_overrides import shader_hash, shader_shape_hash
+            hashes = getattr(ov, "shader_hashes", None) or {}
+            shapes = getattr(ov, "shader_shapes", None) or {}
+            hv, hp = hashes.get("vertexshader"), hashes.get("pixelshader")
+            sv, sp = shapes.get("vertexshader"), shapes.get("pixelshader")
+            self.shader_key = (hv or shader_hash(vs), hp or shader_hash(ps))
+            self.shape_key = (sv or shader_shape_hash(vs), sp or shader_shape_hash(ps))
+
+
+def resolved_override(ov: Any) -> ResolvedOverride:
+    """The resolved values of ``ov``, cached on the override and keyed by its ``version`` (every script write
+    bumps it): the Euler to axis-angle conversion and the validation run once per change, not once per frame.
+    An override without a version (a hand-built stand-in) is resolved every time."""
+    version = getattr(ov, "version", None)
+    hit = getattr(ov, "_resolved", None)
+    if hit is not None and version is not None and hit.version == version:
+        return hit
+    hit = ResolvedOverride(ov)
+    if version is not None:
+        try:
+            ov._resolved = hit
+        except AttributeError:
+            pass
+    return hit
+
+
+def effective_object(obj: Any, ov: Any = None, position: Optional[Vec3] = None,
+                     angle: Optional[float] = None) -> EffectiveObject:
+    """``obj`` (a :class:`WorldObject`) with the override ``ov`` (an ObjectOverride or None) applied.
+
+    ``position``/``angle`` are the app's drawn pose (glide) for the ghost values, used when no script
+    wrote position or rotation. Every value is checked again (once per override version, see
+    :func:`resolved_override`): a non-finite or malformed override field is ignored (the ghost's value
+    stays), magnitudes are clamped, a shape must be a usable asset name.
+    """
+    pos = position if position is not None else obj.position
+    ang = angle if angle is not None else obj.angle
+    if ov is None:
+        return EffectiveObject(position=tuple(pos), axis=tuple(obj.axis), angle=float(ang),  # type: ignore[arg-type]
+                               scale=tuple(obj.scale), shape=obj.shape)  # type: ignore[arg-type]
+    r = resolved_override(ov)
+    rotated = r.axis is not None
+    return EffectiveObject(
+        position=r.position if r.position is not None else tuple(pos),  # type: ignore[arg-type]
+        axis=r.axis if rotated else tuple(obj.axis),  # type: ignore[arg-type]
+        angle=r.angle if rotated else float(ang),
+        scale=r.scale if r.scale is not None else tuple(obj.scale),  # type: ignore[arg-type]
+        shape=r.shape if r.shape is not None else obj.shape,
+        visible=r.visible, shadow=r.shadow, overridden=True, pose_in_scale=r.pose_in_scale)
+
+
+#: Defaults of the client's own lighting (the values the renderer used before scripts could set them).
+DEFAULT_LIGHT_TO = (-0.62, -0.48, 0.42)
+DEFAULT_AMBIENT = 0.30
+DEFAULT_SKY_RGB = (0.55, 0.70, 0.90)
+DEFAULT_ZENITH_RGB = (0.18, 0.38, 0.80)
+DEFAULT_VISIBLE_DISTANCE = 1000.0
+FOG_END_SHARE = 0.85
+FOG_START_SHARE = 0.35
+MAX_VISIBLE_DISTANCE = 100000.0
+MIN_FOG_DISTANCE = 0.05
+
+
+@dataclass
+class EffectiveEnvironment:
+    """The lighting and fog of one frame. ``light_to`` points TOWARD the light (unit length)."""
+
+    light_to: Vec3
+    sun_rgb: Tuple[float, float, float]
+    ambient_rgb: Tuple[float, float, float]
+    horizon: Tuple[float, float, float]     # fog colour, clear colour and the sky's horizon
+    zenith: Tuple[float, float, float]
+    fog_start: float
+    fog_end: float
+    sky_textures: bool = True
+    lit: bool = False                       # a Sun exists (ghost or script values)
+    scripted: bool = False
+
+
+def _env_values(env: Any) -> Dict[str, Any]:
+    values = getattr(env, "values", None)
+    return values if isinstance(values, dict) else {}
+
+
+def effective_environment(sky: Any, sun: Any, overrides: Any = None) -> EffectiveEnvironment:
+    """The lighting from the ghosts' Sky/Sun states with the scripts' Sky and Sun writes on top.
+
+    Sun ``direction`` is the direction the light travels (the light comes FROM ``-direction``), ``color``
+    scales the direct light and ``ambient`` replaces the ambient term. Sky ``fogColor`` (else
+    ``fogVolumeColor1``) is the fog and horizon colour, ``skySolidColor`` the zenith colour,
+    ``fogVolume1``'s first number (else ``visibleDistance``) the distance of full fog, ``fogDistance``
+    where fog starts, and ``useSkyTextures`` false hides the sky box.
+    """
+    sky_v = _env_values(getattr(overrides, "sky", None)) if overrides is not None else {}
+    sun_v = _env_values(getattr(overrides, "sun", None)) if overrides is not None else {}
+    # the ghosts' values (the old renderer behaviour)
+    horizon, distance = DEFAULT_SKY_RGB, DEFAULT_VISIBLE_DISTANCE
+    zenith: Optional[Tuple[float, float, float]] = None
+    if sky is not None:
+        fog = _unit_rgb(getattr(sky, "fog_color", ())) or (0.0, 0.0, 0.0)
+        solid = _unit_rgb(getattr(sky, "solid_color", ())) or (0.0, 0.0, 0.0)
+        if any(c > 0.0 for c in fog):
+            horizon = fog
+        elif any(c > 0.0 for c in solid):
+            horizon = solid
+        vd = getattr(sky, "visible_distance", 0.0)
+        if sanitize.finite(vd) and vd > 1.0:
+            distance = min(float(vd), MAX_VISIBLE_DISTANCE)
+    fog_end = distance * FOG_END_SHARE
+    fog_start = fog_end * FOG_START_SHARE
+    # the scripts' Sky
+    fog_rgb = _unit_rgb(sky_v.get("fogcolor") or ()) or _unit_rgb(sky_v.get("fogvolumecolor1") or ())
+    if fog_rgb is not None:
+        horizon = fog_rgb
+    solid_rgb = _unit_rgb(sky_v.get("skysolidcolor") or ())
+    if solid_rgb is not None:
+        zenith = solid_rgb
+    full = None
+    vol = sky_v.get("fogvolume1")
+    if isinstance(vol, (tuple, list)) and vol and sanitize.finite(vol[0]) and float(vol[0]) > 0.0:
+        full = float(vol[0])
+    elif sanitize.finite(sky_v.get("visibledistance")) and float(sky_v["visibledistance"]) > 0.0:
+        full = float(sky_v["visibledistance"])
+    if full is not None:
+        fog_end = min(max(full, 2.0 * MIN_FOG_DISTANCE), MAX_VISIBLE_DISTANCE)
+        fog_start = fog_end * FOG_START_SHARE
+    start = sky_v.get("fogdistance")
+    if sanitize.finite(start) and 0.0 <= float(start) < fog_end:
+        fog_start = float(start)
+    fog_start = min(max(fog_start, 0.0), fog_end - MIN_FOG_DISTANCE)
+    if zenith is None:
+        zenith = tuple(0.25 * h + 0.75 * z for h, z in zip(horizon, DEFAULT_ZENITH_RGB))  # type: ignore[assignment]
+    textures = sky_v.get("useskytextures")
+    # the scripts' Sun
+    light_to: Vec3 = DEFAULT_LIGHT_TO
+    direction = sun_v.get("direction")
+    d = _vec(direction, 1.0e6) if direction is not None else None
+    if d is not None:
+        n = math.sqrt(sum(c * c for c in d))
+        if n > 1e-9:
+            light_to = (-d[0] / n, -d[1] / n, -d[2] / n)
+    n = math.sqrt(sum(c * c for c in light_to))
+    light_to = (light_to[0] / n, light_to[1] / n, light_to[2] / n)
+    sun_rgb = _unit_rgb(sun_v.get("color") or ()) or (1.0 - DEFAULT_AMBIENT,) * 3
+    ambient_rgb = _unit_rgb(sun_v.get("ambient") or ()) or (DEFAULT_AMBIENT,) * 3
+    return EffectiveEnvironment(
+        light_to=light_to, sun_rgb=sun_rgb, ambient_rgb=ambient_rgb,  # type: ignore[arg-type]
+        horizon=horizon, zenith=zenith, fog_start=fog_start, fog_end=fog_end,  # type: ignore[arg-type]
+        sky_textures=textures is not False, lit=sun is not None or bool(sun_v), scripted=bool(sky_v or sun_v))

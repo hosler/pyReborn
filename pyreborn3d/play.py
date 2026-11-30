@@ -3,6 +3,13 @@
 :class:`Play` owns the controller, the input state, the chat scrollback and the glide of other objects. The
 window loop and the offscreen loop both call :meth:`Play.tick` once per frame and hand the returned
 :class:`Frame` to the renderer, so the two paths cannot drift apart.
+
+With server scripts running, the frame loop steps them first and passes their output to
+:meth:`Play.tick`. While they drive the control object (``out.drives_control``) the built-in
+controller stands down completely: it neither moves nor reports the own object; the view is the
+scripts' committed camera pose and that pose (or what scripts wrote to a GameObject control object)
+is what goes to the link, at the same spacing as the built-in reports. When they stop driving, the
+controller takes over again from where the server has the object.
 """
 from __future__ import annotations
 
@@ -11,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import chat
-from .controls import Controller, InputState, MODE_FREE, Scale, ScaleLatch
+from .controls import ButtonEdges, Controller, InputState, MODE_FREE, Scale, ScaleLatch
 from .demo import DemoScript
 from .motion import MotionTracker
 
@@ -23,6 +30,8 @@ RESEAT_RELATIVE = 1e-6        # ... or this share of its largest coordinate (flo
 SEND_INTERVAL_S = 0.032       # the link's own minimum spacing of data packets (link3d MIN_DATA_INTERVAL_S)
 SNAP_HEIGHTS = 16.0           # a glide longer than this many character heights is a teleport
 CHAT_PANEL_LINES = 6
+MODE_SCRIPT = "script"
+SCRIPT_GRACE_S = 0.5          # scripts keep the control this long after a step that produced no output
 
 
 @dataclass
@@ -41,6 +50,10 @@ class Frame:
     entry_line: str = ""
     mode: str = MODE_FREE
     scale: Optional[Scale] = None
+    #: scripts drive the control object; ``script_pose`` is their camera (position, pitch, roll, yaw), script
+    #: convention, or None when they committed none yet
+    scripted: bool = False
+    script_pose: Optional[Tuple[Vec3, float, float, float]] = None
 
 
 class Play:
@@ -62,6 +75,12 @@ class Play:
         self._bubble_until = 0.0
         self.last_now: Optional[float] = None
         self.chat_sent: List[str] = []
+        self.script_driving = False
+        self.script_started: Optional[float] = None   # when scripts first drove the control object
+        self._script_sent_version: Any = None   # (camera commit, control object's override version) last sent
+        self.script_edges = ButtonEdges()       # the pad's toggle button (F8): once per press (controls.script_input)
+        self._last_out: Any = None              # the last script output, shown through a failed step's grace
+        self._last_out_at = -1e9
 
     # -- chat ----------------------------------------------------------------
 
@@ -88,7 +107,14 @@ class Play:
 
     # -- the frame -----------------------------------------------------------
 
-    def tick(self, dt: float, now: float) -> Frame:
+    def demo_script_keys(self, now: float):
+        """The VK codes a script demo holds now (empty without one, or before scripts drive)."""
+        demo = self.demo
+        if demo is None or not demo.through_scripts or self.script_started is None:
+            return frozenset()
+        return demo.script_keys(now - self.script_started)
+
+    def tick(self, dt: float, now: float, script_out: Any = None) -> Frame:
         world = self.session.world
         own = world.control_object
         frame = Frame()
@@ -107,6 +133,16 @@ class Play:
                 self.controller.set_scale(self.scale)
         frame.scale = self.scale
         self.motion.snap_distance = SNAP_HEIGHTS * self.scale.height
+        if script_out is None and self.script_driving and now - self._last_out_at <= SCRIPT_GRACE_S:
+            script_out = self._last_out          # a failed step: the scripts keep the view for a moment
+        elif script_out is not None:
+            self._last_out, self._last_out_at = script_out, now
+        driving = bool(script_out is not None and script_out.drives_control and not self.session.finished)
+        if driving and not self.script_driving:
+            self.input.release_all()
+        self.script_driving = driving
+        if driving:
+            return self._scripted(frame, world, now, script_out)
         if own is None or self.session.finished:
             frame.poses = self._glide(world, now, skip=-1)
             frame.box_unit = self.scale.height
@@ -116,7 +152,7 @@ class Play:
             self.controller = Controller(self.scale, own.position, yaw=0.0, own_is_camera=is_camera)
             self.controller.place(own.position, camera=is_camera)
             self.sent = own.position
-            if self.demo is not None:
+            if self.demo is not None and not self.demo.through_scripts:
                 self.demo_started = now
         ctl = self.controller
         is_camera = world.control_class == "Camera"
@@ -148,6 +184,39 @@ class Play:
             frame.poses[world.control_index] = (pose.position, pose.yaw)
         return frame
 
+    def _scripted(self, frame: Frame, world: Any, now: float, out: Any) -> Frame:
+        """Scripts drive the control object: nothing of the built-in controller runs."""
+        if self.script_started is None:
+            self.script_started = now
+            if self.demo is not None and self.demo.through_scripts:
+                self.demo_started = now
+        self.input.take_cycle()                  # a camera-cycle request must not wait for the controller
+        self.input.drive()                       # held look deltas are the scripts' business now
+        frame.scripted = True
+        frame.controlled = True
+        frame.mode = MODE_SCRIPT
+        frame.own_index = world.control_index
+        frame.box_unit = self.scale.height if self.scale is not None else 0.0
+        cam = out.camera
+        if cam is not None:
+            frame.script_pose = (tuple(cam.position), cam.pitch, cam.roll, cam.yaw)  # type: ignore[assignment]
+            frame.eye = tuple(cam.position)  # type: ignore[assignment]
+        frame.avatar_visible = world.control_class != "Camera"
+        frame.poses = self._glide(world, now, skip=world.control_index)
+        own_ov = out.overrides.objects.get(world.control_index)
+        version = (cam.version if cam is not None else None, own_ov.version if own_ov is not None else None)
+        if version != self._script_sent_version and now - self._sent_at >= SEND_INTERVAL_S:
+            sent = self.session.send_script_control(out)
+            if sent is not None:
+                self._script_sent_version = version
+                self.sent, self._sent_yaw, self._sent_at = sent[0], None, now
+        if self.controller is not None and self.sent is not None:
+            # When scripts let go, the controller starts where the object now is (no snap back).
+            self.controller.place(self.sent, camera=world.control_class == "Camera")
+            if cam is not None:
+                self.controller.seat_view(cam.yaw, -cam.pitch)     # the view too, or it snaps on the hand-back
+        return frame
+
     @staticmethod
     def _reseat_tolerance(at: Vec3) -> float:
         return max(RESEAT_DISTANCE, RESEAT_RELATIVE * max(abs(c) for c in at))
@@ -165,6 +234,7 @@ class Play:
 
     @property
     def demo_done(self) -> bool:
-        """True once a scripted demo has run its time (False without a demo or before the control object)."""
+        """True once a scripted demo has run its time (False without a demo or before the control object; a
+        script demo starts when scripts first drive the control object)."""
         return (self.demo is not None and self.demo_started is not None and self.last_now is not None
                 and self.demo.finished(self.last_now - self.demo_started))

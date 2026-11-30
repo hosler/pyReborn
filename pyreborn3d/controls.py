@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, NamedTuple, Optional, Tuple
+from typing import Any, FrozenSet, Iterable, NamedTuple, Optional, Sequence, Tuple
 
 from .chat import ChatEntry
 
@@ -411,6 +411,15 @@ class Controller:
         self.grounded = False
         self.last_solid_z = self.position[2]
 
+    def seat_view(self, yaw: float, pitch: float) -> None:
+        """Take over a view the scripts had: ``yaw`` and ``pitch`` in the camera's sense (positive pitch looks
+        up), so a hand-back does not snap the view. A Camera control object faces where it looks."""
+        self.yaw = _num(yaw, self.yaw) % math.tau
+        limit = math.radians(89.0)
+        self.pitch = min(max(_num(pitch, self.pitch), -limit), limit)
+        if self.own_is_camera:
+            self.facing = self.yaw
+
     def set_mode(self, mode: str) -> None:
         if mode not in MODES or mode == self.mode:
             return
@@ -596,3 +605,139 @@ class Controller:
         else:                                       # missing chunk or outside the grid: hold the height
             self.vz = 0.0
         self.position = (nx, ny, z)
+
+
+# -- what server scripts read while they drive the control object ---------------------------------------------
+#
+# Conveniences of this client (the real 5.12 client has none of them): while scripts drive, W/A/S/D are also
+# presented to the scripts as the arrow keys, and a gamepad is translated into the keys and the mouse the hosted
+# server's scripts poll (scratchpad/3d-client/hosted-server-scripts.md section 2: arrows walk, Shift walks
+# slowly, right-button drag orbits, F8 toggles walk / free camera, Page Up / Page Down rise and sink in the free
+# camera). Key codes are Windows virtual-key numbers, as ``keydown2`` takes them.
+
+VK_SHIFT, VK_PRIOR, VK_NEXT = 0x10, 0x21, 0x22
+VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN = 0x25, 0x26, 0x27, 0x28
+VK_F8 = 0x77
+#: W/A/S/D (VK = upper-case ASCII) -> the arrow they stand for while scripts drive.
+WASD_ARROWS = {ord("W"): VK_UP, ord("A"): VK_LEFT, ord("S"): VK_DOWN, ord("D"): VK_RIGHT}
+#: Left stick: below this tilt (after the dead zone) no arrow is held; below PAD_SLOW_BELOW Shift is held too.
+PAD_ARROW_THRESHOLD = 0.3
+PAD_SLOW_BELOW = 0.7
+#: A stick direction holds an arrow when its share along that arrow is above this (about 67 degrees either side,
+#: so diagonals hold two arrows).
+PAD_ARROW_SHARE = 0.38
+#: Right stick at full tilt moves the presented mouse this many pixels per second (the scripts turn 0.003 rad per
+#: pixel and clamp a tick to 100 px, so this is about 1.8 rad/s).
+PAD_DRAG_PX_PER_S = 600.0
+PAD_DRAG_LIMIT = 1.0e5            # the accumulated offset wraps back inside this
+PAD_TRIGGER_HELD = 0.5            # trigger 0..1
+
+
+class ScriptKeys(NamedTuple):
+    """One frame of script-facing input: held VK codes, the right button, and the offset the pad's right stick
+    has moved the presented mouse by (added to the real cursor, so a drag never jumps)."""
+
+    keys: FrozenSet[int]
+    right: bool
+    offset: Tuple[float, float]
+
+
+def _pad_axis(axes: Sequence[Any], i: int, rest: float = 0.0) -> float:
+    try:
+        v = float(axes[i])
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return rest
+    return v if math.isfinite(v) and abs(v) <= 1.0 + 1e-6 else rest
+
+
+class ButtonEdges:
+    """Rising-edge latch for a pad button mapped to a key the scripts treat as a TOGGLE.
+
+    The scripts poll such a key as a level once per script pass, so a button held for many frames would flip
+    the toggle many times. :meth:`update` is called every frame with the button's state: a press (up to down)
+    latches, and the latch stays presented until :meth:`consumed` says a script pass has seen it, so the key
+    reaches exactly one pass per press, even when a frame runs no pass."""
+
+    def __init__(self) -> None:
+        self._down = False
+        self._pending = False
+
+    def update(self, down: bool) -> bool:
+        if down and not self._down:
+            self._pending = True
+        self._down = bool(down)
+        return self._pending
+
+    def consumed(self) -> None:
+        """A script pass has run: the latched press was seen."""
+        self._pending = False
+
+
+def script_input(held_vk: Iterable[int], pad_axes: Optional[Sequence[Any]] = None,
+                 pad_buttons: Optional[Sequence[Any]] = None, dt: Any = 0.0,
+                 offset: Tuple[float, float] = (0.0, 0.0), *, drives: bool = True, suppressed: bool = False,
+                 invert_y: bool = False, dead_zone: float = 0.15,
+                 edges: Optional[ButtonEdges] = None) -> ScriptKeys:
+    """The keys, right button and mouse offset the scripts see this frame.
+
+    ``held_vk``: keyboard keys held (VK codes). ``pad_axes``/``pad_buttons``: one gamepad reading in glfw's
+    standard layout (None without a pad). ``drives``: scripts drive the control object (the W/A/S/D and gamepad
+    translations apply only then). ``suppressed``: a chat entry or GUI text field has the keyboard: nothing is
+    held and the offset stays. ``edges``: the caller's :class:`ButtonEdges` for the Triangle button, which
+    presents F8 (a toggle in the scripts) once per press, not for as long as the button is down; without one
+    each call is its own first press.
+    """
+    if suppressed:
+        return ScriptKeys(frozenset(), False, offset)
+    keys = set()
+    for code in held_vk:
+        try:
+            keys.add(int(code))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    right = False
+    ox, oy = offset
+    if not drives:
+        return ScriptKeys(frozenset(keys), False, offset)
+    keys.update(arrow for letter, arrow in WASD_ARROWS.items() if letter in keys)
+    if pad_axes is None and pad_buttons is None:
+        return ScriptKeys(frozenset(keys), False, offset)
+    from .gamepad import (AXIS_L2, AXIS_LX, AXIS_LY, AXIS_R2, AXIS_RX, AXIS_RY, BTN_TRIANGLE, stick)
+    axes = pad_axes or ()
+    buttons = pad_buttons or ()
+    lx, ly = stick(_pad_axis(axes, AXIS_LX), _pad_axis(axes, AXIS_LY), dead_zone)
+    mag = math.hypot(lx, ly)
+    if mag >= PAD_ARROW_THRESHOLD:
+        sx, sy = lx / mag, -ly / mag            # stick up is -1 on glfw's Y
+        if sy > PAD_ARROW_SHARE:
+            keys.add(VK_UP)
+        if sy < -PAD_ARROW_SHARE:
+            keys.add(VK_DOWN)
+        if sx > PAD_ARROW_SHARE:
+            keys.add(VK_RIGHT)
+        if sx < -PAD_ARROW_SHARE:
+            keys.add(VK_LEFT)
+        if mag < PAD_SLOW_BELOW:
+            keys.add(VK_SHIFT)
+    rx, ry = stick(_pad_axis(axes, AXIS_RX), _pad_axis(axes, AXIS_RY), dead_zone)
+    step = _num(dt)
+    step = min(step, MAX_DT) if step > 0 else 0.0
+    if rx or ry:
+        right = True
+        ox += rx * PAD_DRAG_PX_PER_S * step
+        oy += (-ry if invert_y else ry) * PAD_DRAG_PX_PER_S * step
+        ox = math.remainder(ox, PAD_DRAG_LIMIT) if abs(ox) > PAD_DRAG_LIMIT else ox
+        oy = math.remainder(oy, PAD_DRAG_LIMIT) if abs(oy) > PAD_DRAG_LIMIT else oy
+
+    def pressed(b: int) -> bool:
+        try:
+            return bool(buttons[b])
+        except (IndexError, TypeError):
+            return False
+    if (edges if edges is not None else ButtonEdges()).update(pressed(BTN_TRIANGLE)):
+        keys.add(VK_F8)
+    if (_pad_axis(axes, AXIS_L2, -1.0) + 1.0) / 2.0 > PAD_TRIGGER_HELD:
+        keys.add(VK_NEXT)
+    if (_pad_axis(axes, AXIS_R2, -1.0) + 1.0) / 2.0 > PAD_TRIGGER_HELD:
+        keys.add(VK_PRIOR)
+    return ScriptKeys(frozenset(keys), right, (ox, oy))

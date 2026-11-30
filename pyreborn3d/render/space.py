@@ -12,6 +12,10 @@ World conventions (the 3D server's):
 Camera conventions: ``yaw`` 0 looks along +y, a positive yaw turns toward +x (clockwise from
 above); ``pitch`` 0 is level, positive looks up. Angles are radians. All matrices are the
 usual column-vector form (``clip = M @ [x, y, z, 1]``); upload ``M.T`` row-major to GL.
+
+A server script's camera pose (``eulerrotation`` text ``"pitch roll yaw"``, positive pitch looks
+DOWN, see :mod:`pyreborn3d.scripts.scene_overrides`) becomes this camera in exactly one place,
+:func:`apply_script_pose`.
 """
 from __future__ import annotations
 
@@ -138,6 +142,7 @@ class Camera:
     far: float = FAR_PLANE
     speed: float = DEFAULT_SPEED    # free-flight world units per second, before the user's scale
     speed_scale: float = 1.0        # the user's multiplier (keys)
+    roll: float = 0.0               # about the look direction (script poses only), script sense
 
     @property
     def horizontal_fov(self) -> float:
@@ -148,7 +153,14 @@ class Camera:
         return forward_vector(self.yaw, self.pitch)
 
     @property
+    def beyond_pitch_limit(self) -> bool:
+        """A script pose looks past the clamp the look-at construction can take (its up vector flips there)."""
+        return abs(self.pitch) > PITCH_LIMIT
+
+    @property
     def right(self) -> np.ndarray:
+        if self.beyond_pitch_limit:
+            return script_basis(-self.pitch, self.roll, self.yaw)[0]
         return right_vector(self.yaw)
 
     @property
@@ -183,13 +195,44 @@ class Camera:
 
     def view_matrix(self) -> np.ndarray:
         eye = self.eye
-        return look_at(eye, eye + self.forward)
+        if self.roll == 0.0 and not self.beyond_pitch_limit:
+            return look_at(eye, eye + self.forward)
+        right, fwd, up = script_basis(-self.pitch, self.roll, self.yaw)
+        m = np.identity(4, dtype=np.float64)
+        m[0, :3], m[1, :3], m[2, :3] = right, up, -fwd
+        m[:3, 3] = -m[:3, :3] @ eye
+        return m
 
     def projection(self, aspect: float) -> np.ndarray:
         return perspective(vertical_fov(self.horizontal_fov, aspect), aspect, self.near, self.far)
 
     def view_projection(self, aspect: float) -> np.ndarray:
         return self.projection(aspect) @ self.view_matrix()
+
+
+def script_basis(pitch: float, roll: float, yaw: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(right, forward, up) of a script ``eulerrotation`` (positive pitch looks down): the columns of
+    :func:`pyreborn3d.scripts.scene_overrides.euler_matrix`, the scripts' own definition."""
+    from ..scripts.scene_overrides import euler_matrix
+    m = np.asarray(euler_matrix(pitch, roll, yaw), dtype=np.float64)
+    return m[:, 0], m[:, 1], m[:, 2]
+
+
+def apply_script_pose(camera: "Camera", position: Sequence[float], pitch: float, roll: float, yaw: float) -> bool:
+    """Put ``camera`` exactly at a pose a script committed: the eye at ``position``, looking along the
+    script's forward. Script pitch is positive DOWN, the camera's positive UP, so it is negated; yaw has
+    the same sense in both. The pitch is NOT clamped to the 89 degrees the user's look is: a pose beyond it
+    draws through the scripts' own rotation (:func:`script_basis`, stable straight up and down). False
+    (camera untouched) for a non-finite value."""
+    vals = [float(v) for v in position[:3]] + [float(pitch), float(roll), float(yaw)]
+    if len(vals) != 6 or not all(math.isfinite(v) for v in vals):
+        return False
+    camera.mode = MODE_FREE
+    camera.position = (vals[0], vals[1], vals[2])
+    camera.pitch = math.remainder(-vals[3], 2.0 * math.pi)     # not clamped: a view past straight up is the script's
+    camera.yaw = vals[5] % (2.0 * math.pi)
+    camera.roll = vals[4]
+    return True
 
 
 def parse_camera_spec(spec: str) -> Tuple[Vec3, float, float]:

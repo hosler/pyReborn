@@ -2,7 +2,8 @@
 
 A window (glfw, moderngl) showing the world the session receives, and a way to play in it.
 
-Keys: W/S/A/D move (relative to the camera heading), mouse (click to capture, Esc releases, Esc again closes)
+Keys: W/S/A/D move (relative to the camera heading), mouse (click to capture, Esc releases; Esc again closes
+when no server scripts are loaded, else Esc belongs to the scripts and Ctrl+Q or the close button quits)
 or Q/E and the arrow keys orbit the camera around the character in third person and turn the character in first
 person (look in the free camera), the scroll wheel or [ and ] zoom the third-person camera, Space jumps (flies up
 in the free camera), Left Ctrl goes down (free camera), Left Shift runs (boosts the free camera), Tab cycles
@@ -13,7 +14,16 @@ objects). With a Camera as the control object the camera IS the control object a
 the HUD says why and the window stays open, still responsive, until it is closed.
 
 ``--demo walk|orbit|chat`` drives the same controls from a script for ``--demo-seconds``; offscreen it saves a PNG
-every ``--screenshot-every`` frames into ``--screenshot-dir`` and exits when the demo ends.
+every ``--screenshot-every`` frames into ``--screenshot-dir`` and exits when the demo ends. ``--demo script-walk``
+holds "up" (then "up" and "right") through the server scripts' input path once they drive the control object.
+
+Server scripts (the weapons a 3D server sends) run unless ``--no-scripts``: see :mod:`pyreborn3d.scripts.runtime3d`.
+While they drive the control object the built-in controller stands down, the view is their camera, and as
+conveniences of this client W/A/S/D also count as the arrow keys and a gamepad is translated
+(:func:`pyreborn3d.controls.script_input`): left stick = arrow keys (a partial tilt also holds Shift, slow walk),
+right stick = a right-button drag, Triangle = F8 (once per press), L2/R2 = Page Down/Page Up. A chat entry or a focused GUI text
+field takes all of it. Script GUI and image layers draw as one overlay above the scene. ``--server-shaders``
+(off by default) draws objects with the shaders scripts assign (render/server_shaders.py).
 
 ``--screenshot PATH --frames N [--camera x,y,z,yaw,pitch]`` renders offscreen (EGL, no
 window), saves a PNG after N frames and exits non-zero if neither a control object nor any ghost arrived
@@ -28,9 +38,9 @@ import argparse
 import os
 import sys
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .controls import InputState
+from .controls import InputState, script_input
 from .demo import DEMOS, DemoScript
 from .gamepad import PAD_HINTS, GamepadMapper, GamepadSelector, merge_into
 from .play import Frame, Play
@@ -47,6 +57,8 @@ ASSET_WAIT_S = 12.0        # screenshot: how long to wait for the session's file
 TEXTURE_SETTLE_S = 3.5      # screenshot: keep rendering this long after the last request or load (a file that
                            # arrives is found by the store's next listing and retry, up to ~3 s)
 MAX_EXTRA_FRAMES = 600     # screenshot: frames added while the store still has files to load
+SCRIPT_NEAR_MAX = 0.05     # a script camera's near plane at most (the hosted scripts' character is 0.35 tall)
+LAYER_IMAGE_CACHE = 64
 
 
 class FrameGuard:
@@ -126,6 +138,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--screenshot-every", type=int, default=0, metavar="N",
                    help="offscreen demo: save a PNG every N frames into --screenshot-dir")
     p.add_argument("--screenshot-dir", metavar="DIR", help="where --screenshot-every writes (must exist)")
+    p.add_argument("--no-scripts", action="store_true", help="do not run the scripts the server sends")
+    p.add_argument("--server-shaders", action="store_true",
+                   help="draw objects with the GLSL shaders server scripts assign (translated and validated "
+                        "first, then compiled by your GPU driver); off by default")
     p.add_argument("--settle", type=float, default=4.0,
                    help="screenshot: with ghosts but no control object, wait this long after the last new ghost")
     return p
@@ -160,14 +176,63 @@ def _num_or_zero(value) -> float:
 
 #: The one-line key hint under the HUD, per camera mode.
 KEY_HINTS = {
+    "script": "arrows/WASD walk   Shift slow   right-drag orbit   F8 walk/free camera   PgUp/PgDn up/down   "
+              "Enter: chat   F1: hide",
     "third": "WASD move   mouse/Q/E/arrows orbit   wheel or [ ] zoom   Tab: camera   Enter: chat   F1: hide",
     "first": "WASD move   mouse/Q/E turn   Tab: camera   Enter: chat   F1: hide",
     "free": "WASD fly   mouse/Q/E look   Space/Ctrl up/down   [ ] speed   Tab: camera   Enter: chat   F1: hide",
 }
 
 
+SCRIPT_PAD_HINT = "left stick walk (tilt less: slow)   right stick orbit   Triangle walk/free camera   L2/R2 down/up"
+
+
+QUIT_HINT = "Ctrl+Q: quit"
+
+
+def esc_action(scripts: bool, captured: bool) -> str:
+    """What Esc does: "release" the captured mouse, "quit", or "none". With scripts loaded Esc belongs to them
+    (the hosted server's free camera uses it) and never closes the client by itself."""
+    if captured:
+        return "release"
+    return "none" if scripts else "quit"
+
+
+def is_quit_chord(key: int, mods: int, key_q: int, mod_control: int) -> bool:
+    """Ctrl+Q (glfw key, modifier bits and the two constants)."""
+    return key == key_q and bool(mods & mod_control)
+
+
+def apply_polled_keys(inp: InputState, held: Callable[..., bool], text_focus: bool) -> None:
+    """The polled movement keys into the input state: ``held(*names)`` says whether any glfw key named
+    (``"W"``, ``"LEFT_SHIFT"``) is down. While a text entry (the chat line or a script GUI field) has the
+    keyboard every axis and the jump and run flags are zero, so typing never walks the character."""
+    if text_focus:
+        inp.set_move(forward=0.0, strafe=0.0, turn=0.0, look_keys=0.0, vertical=0.0)
+        inp.jump = inp.run = False
+        return
+
+    def axis(pos: Tuple[str, ...], neg: Tuple[str, ...]) -> float:
+        return (1.0 if held(*pos) else 0.0) - (1.0 if held(*neg) else 0.0)
+
+    inp.set_move(forward=axis(("W",), ("S",)), strafe=axis(("D",), ("A",)),
+                 turn=axis(("E", "RIGHT"), ("Q", "LEFT")), look_keys=axis(("UP",), ("DOWN",)),
+                 vertical=axis(("SPACE",), ("LEFT_CONTROL",)))
+    inp.jump = held("SPACE")
+    inp.run = held("LEFT_SHIFT")
+
+
+def script_status(session: Session3D, frame: Optional[Frame] = None) -> str:
+    """The HUD's script line: how many scripts are loaded and whether they drive the control object."""
+    if session.scripts is None:
+        return "scripts off" + (" (%s)" % session.scripts_error if session.scripts_error else "")
+    drives = frame is not None and frame.scripted
+    return "scripts %d loaded   %s" % (session.scripts_loaded,
+                                       "scripts drive control" if drives else "scripts not driving")
+
+
 def hud_lines(session: Session3D, camera, fps: float, frame: Optional[Frame] = None, pad_name: str = "",
-              source: str = "kb") -> List[str]:
+              source: str = "kb", renderer=None) -> List[str]:
     w = session.world
     pos = w.own_position
     state = session.link_state.value if session.link_state is not None else "-"
@@ -176,13 +241,16 @@ def hud_lines(session: Session3D, camera, fps: float, frame: Optional[Frame] = N
         why = clean_text(session.closed_reason, 120) or "no reason given"
         head.insert(0, "LINK CLOSED: %s (close the window to exit)" % why)
     mode = frame.mode if frame is not None and frame.controlled else "free (no control object)"
-    hints = PAD_HINTS if pad_name and source == "pad" else KEY_HINTS
+    hints = dict(PAD_HINTS, script=SCRIPT_PAD_HINT) if pad_name and source == "pad" else KEY_HINTS
     lines = ["chunks %d/256   objects %d" % (w.terrain.chunk_count, len(w.objects)),
-             ("own %.1f, %.1f, %.1f" % pos) if pos else "own -",
-             "camera %s" % mode]
+             ("own %.2f, %.2f, %.2f" % pos) if pos else "own -",
+             "camera %s" % mode, script_status(session, frame)]
+    if renderer is not None and session.scripts is not None:
+        lines.append(renderer.shader_status)
     if pad_name:
         lines.append("controller: %s" % pad_name)
-    return head + lines + [hints.get(mode, hints["free"])]
+    hint = hints.get(mode, hints["free"])
+    return head + lines + [hint + "   " + QUIT_HINT if session.scripts is not None else hint]
 
 
 def _make_camera(args: argparse.Namespace):
@@ -207,10 +275,113 @@ def drive_free_camera(camera, inp: InputState, dt: float) -> bool:
 
 
 def apply_frame(camera, frame: Frame, fixed: bool) -> None:
-    """Put the camera where the play frame says (a ``--camera`` placement without a demo stays put)."""
-    if frame.controlled and not fixed:
-        camera.mode = "free"
-        camera.position, camera.yaw, camera.pitch = frame.eye, frame.yaw, frame.pitch
+    """Put the camera where the play frame says (a ``--camera`` placement without a demo stays put). While
+    scripts drive, their committed pose is the view, exactly (space.apply_script_pose is the one conversion);
+    before they commit one the camera stays where it was."""
+    if fixed or not frame.controlled:
+        return
+    if frame.scripted:
+        if frame.script_pose is not None:
+            from .render import space
+            position, pitch, roll, yaw = frame.script_pose
+            space.apply_script_pose(camera, position, pitch, roll, yaw)
+        return
+    camera.mode = "free"
+    camera.roll = 0.0
+    camera.position, camera.yaw, camera.pitch = frame.eye, frame.yaw, frame.pitch
+
+
+def fit_script_camera(session: Session3D, camera) -> None:
+    """Clip planes for a script camera: fitted to the scene, the near plane close enough for a small character."""
+    from .render import space
+    world = session.world
+    _centre, radius = space.scene_extent(world)
+    camera.fit_scene(radius, terrain=world.terrain.chunk_count > 0)
+    camera.near = min(camera.near, SCRIPT_NEAR_MAX)
+
+
+def step_scripts(guard: "FrameGuard", session: Session3D, play: Play, now: float, dt: float, keys,
+                 offset, size: Tuple[int, int], *, pad=None, cursor=(0.0, 0.0), buttons=(False, False, False),
+                 text_focus: bool = False, invert_y: bool = False):
+    """One frame of the script runtime under the frame guard. ``keys`` are the held VK codes (keyboard or
+    demo). Returns (StepOutput or None, the new pad drag offset)."""
+    if session.scripts is None:
+        return None, offset
+    from .scripts.input3d import InputSnapshot
+    sk = script_input(keys, getattr(pad, "axes", None), getattr(pad, "buttons", None), dt, offset,
+                      drives=play.script_driving, suppressed=text_focus, invert_y=invert_y,
+                      edges=play.script_edges)
+    snap = InputSnapshot(keys=sk.keys, mouse_x=cursor[0] + sk.offset[0], mouse_y=cursor[1] + sk.offset[1],
+                         left=bool(buttons[0]) and not text_focus, middle=bool(buttons[1]) and not text_focus,
+                         right=(bool(buttons[2]) or sk.right) and not text_focus, text_focus=text_focus,
+                         window_width=int(size[0]), window_height=int(size[1]))
+    out = guard.call("scripts", session.step_scripts, (now, dt, snap), None)
+    if out is not None and getattr(out, "ran_pass", False):
+        play.script_edges.consumed()          # a toggle button's press has now reached a script pass
+    return out, sk.offset
+
+
+def script_summary(session: Session3D) -> str:
+    """One log line: script state, the objects scripts moved, the camera pose, the uplink."""
+    rt = session.scripts
+    if rt is None:
+        return "scripts off"
+    out = session.script_out
+    parts = ["scripts %d loaded, %d passes" % (session.scripts_loaded, rt.passes),
+             "drives %s" % (bool(out.drives_control) if out is not None else False)]
+    cam = out.camera if out is not None else None
+    if cam is not None:
+        parts.append("camera (%.3f, %.3f, %.3f) pitch %.3f yaw %.3f mode %r" % (
+            cam.position[0], cam.position[1], cam.position[2], cam.pitch, cam.yaw, cam.mode))
+    world = session.world
+    moved = [(i, ov) for i, ov in sorted(rt.overrides.objects.items()) if ov.position is not None]
+    for index, ov in moved[:4]:
+        obj = world.objects.get(index)
+        parts.append("%s at (%.3f, %.3f, %.3f)" % (getattr(obj, "name", "") or index, *ov.position))
+    parts.append("uplink %d lines (%d state, %d undelivered), control sends %d" % (
+        session.uplink_lines, session.state_lines, session.uplink_undelivered, session.control_sends))
+    return "; ".join(parts)
+
+
+def script_overlay_visible(rt) -> Tuple[Any, bool, bool]:
+    """(gui manager or None, a GUI root is visible, any layer table holds a record)."""
+    gui = getattr(rt.gs2, "gui", None)
+    roots = getattr(gui, "roots", None) or []
+    gui_visible = any(getattr(r, "visible", False) for r in roots)
+    layers = any(bool(t) for t in rt.gs1.weapon_imgs.values())
+    return gui, gui_visible, layers
+
+
+class LayerImages:
+    """Images for script layers: from the download cache directory, asked for through the session once."""
+
+    def __init__(self, session: Session3D, directory) -> None:
+        self.session = session
+        self.directory = directory
+        self._cache: Dict[str, Any] = {}
+
+    def __call__(self, name: str):
+        from .sanitize import usable_asset_name
+        if name in self._cache:
+            return self._cache[name]
+        image = None
+        if usable_asset_name(name) and self.directory is not None:
+            import pygame
+            for candidate in (name, name.lower()):
+                path = os.path.join(str(self.directory), candidate)
+                if os.path.isfile(path):
+                    try:
+                        image = pygame.image.load(path)
+                    except Exception:
+                        image = None
+                    break
+            if image is None:
+                self.session.want_asset(name)
+        if len(self._cache) >= LAYER_IMAGE_CACHE:
+            self._cache.pop(next(iter(self._cache)))
+        if image is not None:
+            self._cache[name] = image
+        return image
 
 
 def scene_view(frame: Frame):
@@ -234,7 +405,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
     print("GL renderer: %s | %s" % (ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
     store = make_asset_store(args)
     try:
-        renderer = Renderer(ctx, store)
+        renderer = Renderer(ctx, store, server_shaders=args.server_shaders)
         attach_textures(renderer, session)
         target = OffscreenTarget(ctx, size)
         camera = _make_camera(args)
@@ -267,6 +438,8 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
             time.sleep(0.01)
         play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None)
         fixed = bool(args.camera) and not args.demo
+        pad_offset = (0.0, 0.0)
+        script_fit_at = -1e9
         frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
         settle_until = 0.0
         shots, drawn, last = 0, 0, time.monotonic()
@@ -288,16 +461,20 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                     extra -= 1
             if not session.finished:
                 session.step()
-            frame = guard.call("simulation", play.tick, (dt, now), frame)
+            out, pad_offset = step_scripts(guard, session, play, now, dt, play.demo_script_keys(now), pad_offset, size)
+            frame = guard.call("simulation", play.tick, (dt, now, out), frame)
             if frame.controlled:
                 apply_frame(camera, frame, fixed)
+                if frame.scripted and now - script_fit_at >= AUTO_VIEW_REFRESH_S:
+                    script_fit_at = now
+                    fit_script_camera(session, camera)
             else:
                 auto.update(session, camera, now)
                 drive_free_camera(camera, play.input, dt)
             guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
             guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
-                      [] if args.no_hud else hud_lines(session, camera, 0.0, frame), scene_view(frame))
+                      [] if args.no_hud else hud_lines(session, camera, 0.0, frame, renderer=renderer), scene_view(frame))
             drawn += 1
             if args.screenshot_every > 0 and args.screenshot_dir and drawn % args.screenshot_every == 0:
                 shots += 1
@@ -305,10 +482,20 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                 save_png(target, size, path)
                 print("demo shot %s (frame %d, mode %s, own %s)" % (path, drawn, frame.mode,
                                                                    session.world.own_position), flush=True)
+                if session.scripts is not None:
+                    print("  %s; overrides drawn %d, pose scales ignored %d; %s" % (
+                        script_summary(session), renderer.overrides_applied, renderer.pose_scales_ignored,
+                        renderer.shader_status), flush=True)
             time.sleep(FRAME_SLEEP_OFFSCREEN)
         if args.demo:
             print("demo %s done: %d frames, chat sent %r, own %s" % (args.demo, drawn, play.chat_sent,
                                                                     session.world.own_position), flush=True)
+        if renderer.shader_cache is not None:
+            print("%s; refusals: %s" % (renderer.shader_status, "; ".join(
+                str(r) for r in list(renderer.shader_cache.refusals.values())[:6]) or "none"), flush=True)
+        if session.scripts is not None:
+            print("scripts: %s; link %s" % (script_summary(session),
+                                            session.link_state.value if session.link_state else "-"), flush=True)
         if args.screenshot:
             save_png(target, size, args.screenshot)
         print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
@@ -323,6 +510,91 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         return 0 if got_control or ghosts_only else 2
     finally:
         store.close()      # stops the asset worker
+
+
+class WindowScriptUI:
+    """The script GUI and layers of the window client: one offscreen overlay surface (uploaded by the renderer
+    only when it changed) and the routing of glfw input to the GUI (glfw_input.route_input)."""
+
+    def __init__(self, session: Session3D, args: argparse.Namespace) -> None:
+        from .scripts import glfw_input
+        from .scripts.layers import DefaultFonts, LayerDrawer
+        from .scripts.overlay import Overlay
+        self.session = session
+        self.gi = glfw_input
+        size = parse_size(args.size)
+        self.overlay = Overlay(size[0], size[1], flip_for_gl=False)
+        self.fonts = DefaultFonts()
+        directory = None
+        try:
+            from pyreborn.asset_paths import server_cache_dir
+            directory = args.assets or server_cache_dir(args.host, args.port)
+        except Exception:
+            directory = args.assets
+        self.drawer = LayerDrawer(LayerImages(session, directory), self.fonts)
+        self.scroll = glfw_input.ScrollAccumulator()
+        self._fb = (size[0], size[1])
+        self._last_pos = (0.0, 0.0)
+
+    def _state(self):
+        rt = self.session.scripts
+        if rt is None:
+            return None, False, False
+        return script_overlay_visible(rt)
+
+    @property
+    def keyboard_captured(self) -> bool:
+        gui, visible, _layers = self._state()
+        return bool(visible and gui is not None and gui.keyboard_captured)
+
+    def route(self, kind: str, chat_active: bool, captured: bool) -> str:
+        gui, visible, _layers = self._state()
+        return self.gi.route_input(kind, chat_active, visible and gui is not None,
+                                   bool(gui is not None and gui.keyboard_captured), not captured)
+
+    def _send(self, event) -> bool:
+        gui = self._state()[0]
+        if event is None or gui is None:
+            return False
+        consumed = bool(gui.handle_event(event))
+        self.overlay.mark_dirty("input")
+        return consumed
+
+    def _fb_pos(self, window, x: float, y: float) -> Tuple[float, float]:
+        import glfw
+        ww, wh = glfw.get_window_size(window)
+        fw, fh = self._fb
+        return (x * fw / ww if ww > 0 else x, y * fh / wh if wh > 0 else y)
+
+    def gui_key(self, key: int, action: int, mods: int) -> bool:
+        return self._send(self.gi.key_event(key, action, mods))
+
+    def gui_char(self, codepoint: int) -> bool:
+        return self._send(self.gi.char_event(codepoint))
+
+    def gui_mouse_button(self, window, button: int, action: int) -> bool:
+        import glfw
+        pos = self._fb_pos(window, *glfw.get_cursor_pos(window))
+        return self._send(self.gi.mouse_button_event(button, action, pos))
+
+    def gui_motion(self, window, x: float, y: float) -> bool:
+        pos = self._fb_pos(window, x, y)
+        rel = (pos[0] - self._last_pos[0], pos[1] - self._last_pos[1])
+        self._last_pos = pos
+        return self._send(self.gi.mouse_motion_event(pos, rel))
+
+    def update_overlay(self, renderer, size: Tuple[int, int]) -> None:
+        """Redraw the overlay when something asked for it and hand the frame to the renderer; when nothing is
+        visible this costs one call that returns at once."""
+        self._fb = size
+        gui, gui_visible, layers = self._state()
+        rt = self.session.scripts
+        if gui_visible or layers:
+            self.overlay.resize(*size)
+        stores = list(rt.gs1.weapon_imgs.values()) if rt is not None and layers else None
+        frame = self.overlay.update(gui_visible or layers, gui if gui_visible else None,
+                                    self.drawer if layers else None, stores, self.fonts)
+        renderer.update_overlay(frame, (self.overlay.width, self.overlay.height))
 
 
 def run_window(args: argparse.Namespace, session: Session3D) -> int:
@@ -351,7 +623,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     ctx = moderngl.create_context(require=330)
     print("window opened %dx%d; GL renderer: %s | %s"
           % (size[0], size[1], ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
-    renderer = Renderer(ctx, make_asset_store(args))
+    renderer = Renderer(ctx, make_asset_store(args), server_shaders=args.server_shaders)
     attach_textures(renderer, session)
     camera = _make_camera(args)
     guard, auto = FrameGuard(), AutoView(place=not args.camera)
@@ -370,6 +642,15 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     hud_at, hud = 0.0, []
     frame = Frame()
     quit_requested = False
+    held_glfw: set = set()            # glfw keys held now (for the scripts' keydown2)
+    pad_offset = (0.0, 0.0)
+    script_fit_at = -1e9
+    ui: Optional[WindowScriptUI] = None      # built inside the try below: a failure there still releases the window
+
+    def gui_route(kind: str) -> str:
+        if ui is None:
+            return "chat" if inp.chat.active and kind != "mouse" else "controls"
+        return ui.route(kind, inp.chat.active, captured)
 
     def set_capture(on: bool) -> None:
         nonlocal captured, last_cursor
@@ -377,9 +658,19 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
         last_cursor = None
         glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_DISABLED if on else glfw.CURSOR_NORMAL)
 
-    def on_key(_win, key, _scancode, action, _mods) -> None:
-        """Edges only: the chat line, the mode and HUD keys. Held keys are polled each frame."""
+    def on_key(_win, key, _scancode, action, mods) -> None:
+        """Edges only: the chat line, the mode and HUD keys. Held keys are polled each frame (and tracked here
+        for the scripts)."""
         nonlocal quit_requested
+        if action == glfw.RELEASE:
+            held_glfw.discard(key)
+        elif len(held_glfw) < 64:
+            held_glfw.add(key)
+        if action == glfw.PRESS and is_quit_chord(key, mods, glfw.KEY_Q, glfw.MOD_CONTROL):
+            quit_requested = True
+            return
+        if not inp.chat.active and gui_route("key") == "gui" and ui.gui_key(key, action, mods):
+            return                                   # the script GUI took it
         if action == glfw.RELEASE:
             return
         source[0] = "kb"
@@ -398,9 +689,10 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                 play.open_chat()
                 set_capture(False)
         elif key == glfw.KEY_ESCAPE:
-            if captured:
+            act = esc_action(session.scripts is not None, captured)
+            if act == "release":
                 set_capture(False)
-            else:
+            elif act == "quit":
                 quit_requested = True
         elif key == glfw.KEY_TAB:
             auto.touched = True
@@ -421,6 +713,20 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     def on_char(_win, codepoint) -> None:
         if inp.chat.active:
             inp.chat.insert(chr(codepoint))
+        elif gui_route("char") == "gui":
+            ui.gui_char(codepoint)
+
+    def on_mouse_button(_win, button, action, _mods) -> None:
+        if gui_route("mouse") == "gui":
+            ui.gui_mouse_button(window, button, action)
+
+    def on_cursor(_win, x, y) -> None:
+        if gui_route("mouse") == "gui":
+            ui.gui_motion(window, x, y)
+
+    def on_focus(_win, focused) -> None:
+        if not focused:
+            held_glfw.clear()                         # a key released in another window never reports here
 
     def on_scroll(_win, _dx, dy) -> None:
         if not inp.chat.active:
@@ -429,7 +735,12 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     glfw.set_key_callback(window, on_key)
     glfw.set_char_callback(window, on_char)
     glfw.set_scroll_callback(window, on_scroll)
+    glfw.set_mouse_button_callback(window, on_mouse_button)
+    glfw.set_cursor_pos_callback(window, on_cursor)
+    glfw.set_window_focus_callback(window, on_focus)
     try:
+        if session.scripts is not None:
+            ui = WindowScriptUI(session, args)
         while not glfw.window_should_close(window) and not quit_requested:
             now = time.monotonic()
             dt = min(now - last, 0.1)
@@ -439,7 +750,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                 break
             if not session.finished:
                 session.step()
-            if not captured and not inp.chat.active and not args.demo \
+            if not captured and not inp.chat.active and not args.demo and gui_route("mouse") != "gui" \
                     and glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS:
                 set_capture(True)
             if captured:
@@ -449,18 +760,14 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                     source[0] = "kb"
                     inp.add_look((cx - last_cursor[0]) * MOUSE_SENSITIVITY, -(cy - last_cursor[1]) * MOUSE_SENSITIVITY)
                 last_cursor = (cx, cy)
+            text_focus = inp.chat.active or (ui is not None and ui.keyboard_captured)
             if not args.demo:
-                down = lambda *ks: any(glfw.get_key(window, k) == glfw.PRESS for k in ks)  # noqa: E731
-                axis = lambda pos, neg: (1.0 if down(*pos) else 0.0) - (1.0 if down(*neg) else 0.0)  # noqa: E731
-                inp.set_move(forward=axis((glfw.KEY_W,), (glfw.KEY_S,)), strafe=axis((glfw.KEY_D,), (glfw.KEY_A,)),
-                             turn=axis((glfw.KEY_E, glfw.KEY_RIGHT), (glfw.KEY_Q, glfw.KEY_LEFT)),
-                             look_keys=axis((glfw.KEY_UP,), (glfw.KEY_DOWN,)),
-                             vertical=axis((glfw.KEY_SPACE,), (glfw.KEY_LEFT_CONTROL,)))
-                inp.jump = down(glfw.KEY_SPACE)
-                inp.run = down(glfw.KEY_LEFT_SHIFT)
+                apply_polled_keys(inp, lambda *names: any(
+                    glfw.get_key(window, getattr(glfw, "KEY_" + n)) == glfw.PRESS for n in names), text_focus)
                 if inp.forward or inp.strafe or inp.vertical:
                     auto.touched = True
                     source[0] = "kb"
+            reading = None
             if pad is not None:
                 reading = pad.poll(now)
                 pad_name = pad.device_name if reading is not None else ""
@@ -477,18 +784,35 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                     elif act == "open_chat" and not session.finished:
                         play.open_chat()
                         set_capture(False)
-            frame = guard.call("simulation", play.tick, (dt, now), frame)
+            out = None
+            if session.scripts is not None:
+                from .scripts.input3d import vk_from_glfw
+                keys = {vk_from_glfw(k) for k in held_glfw} | set(play.demo_script_keys(now))
+                buttons = tuple(glfw.get_mouse_button(window, b) == glfw.PRESS for b in
+                                (glfw.MOUSE_BUTTON_LEFT, glfw.MOUSE_BUTTON_MIDDLE, glfw.MOUSE_BUTTON_RIGHT))
+                if ui is not None and gui_route("mouse") == "gui":
+                    buttons = (False, False, False)   # the GUI has the mouse
+                out, pad_offset = step_scripts(guard, session, play, now, dt, keys, pad_offset,
+                                               glfw.get_window_size(window), pad=reading,
+                                               cursor=glfw.get_cursor_pos(window), buttons=buttons,
+                                               text_focus=text_focus, invert_y=args.gamepad_invert_y)
+            frame = guard.call("simulation", play.tick, (dt, now, out), frame)
             if frame.controlled:
                 apply_frame(camera, frame, fixed=False)
+                if frame.scripted and now - script_fit_at >= AUTO_VIEW_REFRESH_S:
+                    script_fit_at = now
+                    fit_script_camera(session, camera)
             else:
                 auto.update(session, camera, now)
                 drive_free_camera(camera, inp, dt)
             fbw, fbh = glfw.get_framebuffer_size(window)
             if fbw > 0 and fbh > 0:
+                if ui is not None:
+                    guard.run("overlay", ui.update_overlay, renderer, (fbw, fbh))
                 guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                           (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
                 if now - hud_at >= HUD_REFRESH_S:
-                    hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0])), now
+                    hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0], renderer)), now
                 guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen,
                           hud if inp.hud_visible else [], scene_view(frame))
             glfw.swap_buffers(window)
@@ -524,6 +848,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not session.open():
         print("open failed: %s" % session.failure, flush=True)
         return 1
+    if not args.no_scripts:
+        session.start_scripts()
     try:
         return run_offscreen(args, session) if (args.screenshot or args.screenshot_dir) else run_window(args, session)
     finally:
