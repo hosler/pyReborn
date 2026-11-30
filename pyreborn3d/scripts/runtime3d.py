@@ -28,12 +28,18 @@ Integration surface (the frame loop's only contact with this package)
   built-in controller should stand down and send the scripts' pose instead.
 * ``ran_pass``: a script pass ran during this step.
 
-Timing: a script pass runs at most once per ``step`` and at most :data:`SCRIPT_HZ` times a second
-(a 5.12 client runs scripts at 7-15 Hz: scratchpad/3d-client/hosted-server-scripts.md, section
-3.2, which cites the community guide). A pass advances every GS2 and GS1 timer by the elapsed
-script time, under the engine's existing rules (``setTimer`` values as written, a timer fires
-once its remaining time drops below 0.0001, so a ``setTimer(0.016)`` fires once per pass).
-``timevar2`` is the clock's wall time.
+Timing: a regular script pass runs once per ``step`` that has frame time (``dt`` > 0), so script
+timers fire at the rate the scripts ask for, up to once per rendered frame. A pass advances every
+GS2 and GS1 timer by the frame's real seconds (capped at :data:`MAX_FRAME_DT`), under the engine's
+existing rules (``setTimer`` values as written, a timer fires once its remaining time drops below
+0.0001): a ``setTimer(0.016)`` fires every frame at 60 fps, a ``setTimer(0.05)`` every third one.
+``timevar2`` is the clock's wall time, so a script that measures its own elapsed time (the hosted
+``-G3D/Player`` steps a fixed 0.05 s and interpolates its pose by the time since the last step)
+sees real time at any frame rate. There used to be a cap of 15 passes a second, after how often a
+real 5.12 fires a timer (7-15 Hz, scratchpad/3d-client/hosted-server-scripts.md section 3.2); that
+script re-arms 0.016 s and expects every frame, and under the cap its character and chase camera
+moved only 15 times a second at 60 fps. The per-frame budget below is unchanged: a pass is still
+at most :data:`PASS_SECONDS` of script time plus one grace, whatever the frame rate.
 
 Bounds (scripts-gui-design.md section 2, "Security"): the VM caps every event at 500k operations
 and 50 errors; here a script is at most :data:`MAX_SCRIPT_BYTES`, at most :data:`MAX_WEAPONS`
@@ -93,9 +99,8 @@ from .scene_overrides import CameraPose, SceneOverrides
 
 logger = logging.getLogger(__name__)
 
-#: Script passes per second at most, and the script time one pass advances.
-SCRIPT_HZ = 15.0
-SCRIPT_STEP = 1.0 / SCRIPT_HZ
+#: The script time the first pass advances (a step before any frame time has passed still runs one).
+SCRIPT_STEP = 1.0 / 15.0
 #: A frame longer than this counts as this long (a stall must not burst passes or timers).
 MAX_FRAME_DT = 0.25
 #: Bytes of one script's bytecode, and weapons loaded at once.
@@ -581,7 +586,7 @@ class ScriptRuntime3D:
             frame = 0.0
         self._accumulator = min(self._accumulator + min(frame, MAX_FRAME_DT), MAX_FRAME_DT + SCRIPT_STEP)
         ran = continued = False
-        if self._accumulator >= SCRIPT_STEP:
+        if self._accumulator > 0.0:
             script_dt = min(self._accumulator, MAX_FRAME_DT)
             self._accumulator = 0.0
             self._script_pass(script_dt)

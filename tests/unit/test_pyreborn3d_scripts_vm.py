@@ -346,3 +346,68 @@ def test_player_has_the_camera():
     run(rt, t, 1)
     assert vm.this.get("hascam") in (1, 1.0, True)
     assert vm.this.get("cammode") == ""
+
+
+# -- facing: a script's eulerrotation on an object, as drawn ------------------------------------------
+
+def test_scripted_heading_faces_the_way_the_object_moves():
+    """A script that walks the Crate along its heading (x += sin h, y += cos h) and writes "0 0 <pi - h>"
+    (the form a model whose face looks along -y at rest needs) gets a drawn face along the walk."""
+    import math
+
+    import numpy as np
+
+    from pyreborn3d.render import space
+    from pyreborn3d.world import effective_object
+    rt, t = make_runtime()
+    vm = load(rt, "-Walker", TICKER % """
+      if (this.crate == null) for (temp.o : MissionGroup) if (temp.o.name == "Crate") this.crate = temp.o;
+      temp.p = this.crate.position.tokenize(" ");
+      this.crate.position = format("%f %f %f", temp.p[0] + sin(this.h) * 0.1, temp.p[1] + cos(this.h) * 0.1, temp.p[2]);
+      this.crate.eulerrotation = format("0 0 %f", 3.141592653 - this.h);
+    """)
+    for degrees in (0.0, 90.0, 180.0, 270.0, 37.0):
+        h = math.radians(degrees)
+        vm.this.set("h", h)
+        before = rt.overrides.objects[1].position if 1 in rt.overrides.objects else (1.0, 2.0, 0.5)
+        run(rt, t, 1)
+        ov = rt.overrides.objects[1]
+        moved = np.subtract(ov.position, before)[:2]
+        eff = effective_object(rt.session.world.objects[1], ov)
+        face = space.model_matrix(eff.position, eff.axis, eff.angle, eff.scale)[:3, :3] @ np.array([0.0, -1, 0])
+        assert np.allclose(moved / np.linalg.norm(moved), (math.sin(h), math.cos(h)), atol=1e-4), degrees
+        assert np.allclose(face, (math.sin(h), math.cos(h), 0.0), atol=1e-6), degrees
+
+
+# -- pass rate: a script that asks for every frame gets every frame -----------------------------------
+
+def test_a_016_timer_moves_an_object_every_frame_at_60_fps():
+    from pyreborn3d.world import resolved_override
+    rt, t = make_runtime()
+    vm = load(rt, "-Smooth", """
+      function onCreated() { this.start = timevar2; this.last = timevar2; setTimer(0.016); }
+      function onTimeout() {
+        setTimer(0.016);
+        temp.now = timevar2;
+        this.gap = temp.now - this.last;
+        this.last = temp.now;
+        if (this.crate == null) for (temp.o : MissionGroup) if (temp.o.name == "Crate") this.crate = temp.o;
+        this.crate.position = format("%f 0 0", temp.now - this.start);
+        this.fired++;
+      }
+    """)
+    out = rt.step(t[0], 0.0)                           # the first step runs a pass
+    versions, resolved, gaps = [], set(), []
+    for _ in range(60):                                # one second at 60 frames
+        t[0] += 1 / 60
+        out = rt.step(t[0], 1 / 60)
+        ov = out.overrides.objects.get(1)
+        if ov is not None:
+            versions.append(ov.version)
+            resolved.add(resolved_override(ov).position)
+        gaps.append(vm.this.get("gap"))
+    changes = sum(1 for a, b in zip(versions, versions[1:]) if a != b)
+    assert changes >= 55 and len(resolved) >= 55
+    assert vm.this.get("fired") >= 58
+    # the script's own clock moves with real time: one frame between two timeouts
+    assert sorted(g for g in gaps if g)[len(gaps) // 2] == pytest.approx(1 / 60, abs=1e-6)

@@ -34,8 +34,8 @@ from reborn_protocol.gs2 import GS2Object, active_budget
 
 from .. import sanitize
 from .scene_overrides import (OBJECT_FIELDS, SHADER_MEMBERS, SKY_FIELDS, SUN_FIELDS, CameraPose,
-                              SceneOverrides, axis_angle_to_euler, euler_matrix, forward_from_euler,
-                              format_number, format_value, format_vec, parse_numbers)
+                              SceneOverrides, axis_angle_to_euler, axis_angle_to_object_euler, euler_matrix,
+                              format_number, format_value, format_vec, object_euler_matrix, parse_numbers)
 
 Vec3 = Tuple[float, float, float]
 
@@ -326,7 +326,7 @@ class SceneObjectProxy(_Proxy):
         obj = self.obj
         if obj is None:
             return (0.0, 0.0, 0.0)
-        return axis_angle_to_euler(obj.axis, obj.angle)
+        return axis_angle_to_object_euler(obj.axis, obj.angle)
 
     def current_scale(self) -> Vec3:
         ov = self.override
@@ -366,8 +366,8 @@ class SceneObjectProxy(_Proxy):
         if key == "scale":
             return format_vec(self.current_scale())
         if key == "forwardvector":
-            p, _r, y = self.current_euler()
-            return format_vec(forward_from_euler(p, y))
+            m = object_euler_matrix(*self.current_euler())
+            return format_vec((m[0][1], m[1][1], m[2][1]))
         if key == "shape":
             if ov is not None and ov.shape is not None:
                 return ov.shape

@@ -309,15 +309,16 @@ def test_uplink_meter():
     assert sum(meter.take() for _ in range(100)) == 10
 
 
-def test_step_runs_at_most_one_pass_at_script_rate():
+def test_step_runs_one_pass_per_frame_with_frame_time():
     rt, t = make_runtime()
     ran = 0
     for _ in range(60):                                          # one second at 60 fps
         t[0] += 1 / 60
         ran += rt.step(t[0], 1 / 60).ran_pass
-    assert 14 <= ran <= 16
+    assert ran == 60                                             # timers may fire every frame
     assert rt.step(t[0], 10.0).ran_pass and rt.step(t[0], math.nan).ran_pass is False
-    assert SCRIPT_STEP == pytest.approx(1 / 15)
+    assert rt.step(t[0], 0.0).ran_pass is False                  # no frame time: no timer advances
+    assert SCRIPT_STEP == pytest.approx(1 / 15)                  # what the very first pass advances
 
 
 def test_import_pulls_no_graphics():

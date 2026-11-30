@@ -58,6 +58,119 @@ def test_positive_angle_about_z_turns_clockwise_seen_from_above():
     assert np.allclose(space.axis_angle_matrix((0, 0, 0), 1.0), np.identity(3))
 
 
+# -- rotation sense: the wire's axis+angle turns clockwise, an object's eulerrotation counter-clockwise --
+
+#: (degrees, +y after a wire (0, 0, 1) turn, +y after an object eulerrotation "0 0 <angle>"), by hand
+SENSE_CASES = [
+    (0.0, (0.0, 1.0), (0.0, 1.0)),
+    (90.0, (1.0, 0.0), (-1.0, 0.0)),
+    (180.0, (0.0, -1.0), (0.0, -1.0)),
+    (270.0, (-1.0, 0.0), (1.0, 0.0)),
+    (37.0, (0.6018150232, 0.7986355100), (-0.6018150232, 0.7986355100)),
+]
+
+
+@pytest.mark.parametrize("degrees,wire_fwd,euler_fwd", SENSE_CASES)
+def test_wire_axis_angle_turns_clockwise_seen_from_above(degrees, wire_fwd, euler_fwd):
+    a = math.radians(degrees)
+    m = space.axis_angle_matrix((0, 0, 1), a)
+    assert np.allclose(m @ np.array([0.0, 1, 0]), (*wire_fwd, 0.0), atol=1e-9)
+    # the same turn about -z is the opposite sense
+    back = space.axis_angle_matrix((0, 0, -1), a)
+    assert np.allclose(back @ np.array([0.0, 1, 0]), (*euler_fwd, 0.0), atol=1e-9)
+    mm = space.model_matrix((5, 6, 7), (0, 0, 1), a, (2, 2, 2))
+    assert np.allclose(mm @ np.array([0.0, 1, 0, 1]), (5 + 2 * wire_fwd[0], 6 + 2 * wire_fwd[1], 7, 1), atol=1e-9)
+
+
+@pytest.mark.parametrize("degrees,wire_fwd,euler_fwd", SENSE_CASES)
+def test_object_eulerrotation_turns_counter_clockwise_seen_from_above(degrees, wire_fwd, euler_fwd):
+    from pyreborn3d.scripts import scene_overrides as so
+    a = math.radians(degrees)
+    axis, angle = so.object_euler_to_axis_angle(0.0, 0.0, a)
+    m = space.axis_angle_matrix(axis, angle)
+    assert np.allclose(m @ np.array([0.0, 1, 0]), (*euler_fwd, 0.0), atol=1e-9)
+    assert np.allclose(np.asarray(so.object_euler_matrix(0.0, 0.0, a)), m, atol=1e-9)
+    # a model whose face looks along -y at rest, written "0 0 <pi - heading>", faces the heading
+    heading = a
+    axis, angle = so.object_euler_to_axis_angle(0.0, 0.0, math.pi - heading)
+    face = space.axis_angle_matrix(axis, angle) @ np.array([0.0, -1, 0])
+    assert np.allclose(face, (*wire_fwd, 0.0), atol=1e-9)
+    # reading the rotation back gives the same rotation
+    back = so.axis_angle_to_object_euler(axis, angle)
+    assert np.allclose(np.asarray(so.object_euler_matrix(*back)),
+                       np.asarray(so.object_euler_matrix(0.0, 0.0, math.pi - heading)), atol=1e-9)
+
+
+def _rx(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+def _ry(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+
+
+def _rz(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+def test_object_eulerrotation_matches_the_real_clients_read_backs():
+    """The real 5.12's own answers (third-party/Graal_analysis/torque/conformance/results.tsv:6 and :92): "0 0 90"
+    (radians) reads forward (-0.893996596, -0.448073625, 0) and transform axis (0, 0, -1) at 116.62015253
+    degrees; a forward of +x reads "0 0 -1.570796251"; "1 2 3" is the right-handed Rz(3) Rx(1) Ry(2), which
+    the client reads back as the same matrix in Rx Ry Rz form (2.370846271, -1.252003312, 0.245741143)."""
+    from pyreborn3d.scripts import scene_overrides as so
+    m = space.axis_angle_matrix(*so.object_euler_to_axis_angle(0.0, 0.0, 90.0))
+    assert np.allclose(m @ np.array([0.0, 1, 0]), (-0.893996596, -0.448073625, 0.0), atol=1e-6)
+    assert np.allclose(m, space.axis_angle_matrix((0, 0, -1), math.radians(116.62015253)), atol=1e-6)
+    to_east = space.axis_angle_matrix((0, 0, 1), math.pi / 2)            # +y -> +x on the wire
+    assert np.allclose(to_east @ np.array([0.0, 1, 0]), (1, 0, 0), atol=1e-12)
+    assert so.axis_angle_to_object_euler((0, 0, 1), math.pi / 2) == pytest.approx((0.0, 0.0, -1.570796251),
+                                                                                  abs=1e-6)
+    e = np.asarray(so.object_euler_matrix(1.0, 2.0, 3.0))
+    assert np.allclose(e, _rz(3.0) @ _rx(1.0) @ _ry(2.0), atol=1e-12)
+    assert np.allclose(e, _rx(2.370846271) @ _ry(-1.252003312) @ _rz(0.245741143), atol=1e-6)
+    # the Camera keeps its own sense: positive yaw turns toward +x (the chase camera scripts rely on it)
+    cam = np.asarray(so.euler_matrix(0.0, 0.0, math.pi / 2))
+    assert np.allclose(cam[:, 1], (1, 0, 0), atol=1e-12)
+
+
+def test_both_draw_paths_get_the_same_model_rotation(monkeypatch):
+    """A scripted object with a vertex shader goes through the server program or, without one, the native
+    shape path; both are handed the same rotation (the server path keeps the pose index in scale.x)."""
+    from types import SimpleNamespace
+    from pyreborn3d.render import renderer as R
+    from pyreborn3d.scripts.scene_overrides import SceneOverrides
+    from pyreborn3d.world import WorldObject
+    store = SceneOverrides()
+    store.write_object(5, "eulerrotation", "0 0 %f" % (math.pi - math.radians(37.0)))
+    store.write_object(5, "scale", "%f 1 1" % (1 + 3 / 128))
+    store.write_object(5, "vertexshader", "void main() { gl_Position = ftransform(); }")
+    store.write_object(5, "shape", "a.3ds")
+    obj = WorldObject(5, "GameObject", name="ChildLink", position=(1.0, 2.0, 3.0), shape="a.3ds")
+    world = SimpleNamespace(control_index=-1, sun=None, overrides=store)
+    got = {}
+    for server in (True, False):
+        r = R.Renderer.__new__(R.Renderer)
+        r._view, r.environment, r._effs, r._overrides = R.SceneView(), None, {}, store
+        r.overrides_applied = r.pose_scales_ignored = r.server_draws = 0
+        r._programs = {}
+        r.gpu = SimpleNamespace(shape=lambda name: SimpleNamespace(parts=[object()]))
+        monkeypatch.setattr(r, "_server_program", lambda index, ov, s=server: object() if s else None,
+                            raising=False)
+        r._draw_shape_server = lambda shape, program, model, normal, lit, s=server: got.__setitem__(s, model)
+        r._draw_shape = lambda shape, model, normal, lit, s=server: got.__setitem__(s, model)
+        r._draw_objects(world, [obj])
+    rot = {k: m[:3, :3] / np.linalg.norm(m[:3, :3], axis=0) for k, m in got.items()}
+    assert np.allclose(rot[True], rot[False], atol=1e-12)
+    assert np.allclose(got[True][:3, 0], rot[True][:, 0] * (1 + 3 / 128))         # the pose index rides scale.x
+    face = rot[True] @ np.array([0.0, -1, 0])
+    assert np.allclose(face, (0.6018150232, 0.7986355100, 0.0), atol=1e-9)        # heading 37 degrees
+    assert np.allclose(got[True][:3, 3], (1, 2, 3)) and np.allclose(got[False][:3, 3], (1, 2, 3))
+
+
 def test_model_matrix_treats_zero_scale_as_unit():
     m = space.model_matrix((1, 2, 3), (0, 0, 1), 0.0, (0, 0, 0))
     assert np.allclose(m @ np.array([1.0, 1, 1, 1]), (2, 3, 4, 1))

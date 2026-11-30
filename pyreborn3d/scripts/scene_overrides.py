@@ -29,6 +29,20 @@ Conventions (hosted-server-scripts.md section 1.1, verified against the scripts'
   sends (axis (0, 0, 1) with angle ``yaw``): engine ``(axis, a)`` is the right-handed rotation
   ``(axis, -a)``. :func:`euler_to_axis_angle` and :func:`axis_angle_to_euler` convert between the
   two forms in that sense.
+
+Object rotation (every scene object that is not the Camera) is a DIFFERENT convention, defined in
+exactly one place, :func:`object_euler_matrix`: a GameObject's ``eulerrotation`` ``"x y z"`` is the
+right-handed ``Rz(z) . Rx(x) . Ry(y)``, so a positive ``z`` turns the object COUNTER-clockwise seen
+from above and its rest-pose +Y goes to ``(-sin z, cos z)``. Evidence, all from the real 5.12:
+``eulerrotation = "0 0 90"`` reads back forward ``(-0.894, -0.448, 0)`` and transform axis
+``(0, 0, -1)`` at 116.62 degrees (2.0354 rad, 90 mod 2 pi, turned counter-clockwise); a forward of
+``(1, 0, 0)`` reads back ``"0 0 -1.5708"`` (third-party/Graal_analysis/torque/conformance/results.tsv:92);
+``"1 2 3"`` written equals ``Rz(3) Rx(1) Ry(2)`` right-handed (the read-back
+``"2.3708 -1.2520 0.2457"`` is the same matrix as ``Rx Ry Rz``, results.tsv:6). Hosted scripts
+rely on it: ``-G3D/Player`` writes ``"0 0 <pi - heading>"`` for a model whose face looks along -Y
+at rest, and its own vertex shader rotates by that angle counter-clockwise. The Camera keeps the
+``"pitch roll yaw"`` sense above (positive yaw turns clockwise); scripts drive the chase camera
+with it, and its read-back echoes what was written (results.tsv:90).
 """
 from __future__ import annotations
 
@@ -168,6 +182,26 @@ def axis_angle_to_euler(axis: Sequence[float], angle: float) -> Vec3:
     rest = _mul(_mul(_rx(pitch), _rz(yaw)), m)      # = Ry(-roll)
     roll = math.atan2(rest[2][0], rest[0][0])
     return pitch, roll, yaw
+
+
+def object_euler_matrix(x: float, y: float, z: float) -> Matrix:
+    """Rows of a scene object's ``eulerrotation`` ``"x y z"``: the right-handed ``Rz(z) . Rx(x) . Ry(y)``
+    (see "Object rotation" in the module docstring). It is the camera's :func:`euler_matrix` with every
+    component negated, which is how the two conversions below reuse it."""
+    return euler_matrix(-x, -y, -z)
+
+
+def object_euler_to_axis_angle(x: float, y: float, z: float) -> Tuple[Vec3, float]:
+    """The engine-sense axis-angle of a scene object's ``eulerrotation``: the one rotation the renderer
+    draws it with and the link sends for it."""
+    return euler_to_axis_angle(-x, -y, -z)
+
+
+def axis_angle_to_object_euler(axis: Sequence[float], angle: float) -> Vec3:
+    """A scene object's ``eulerrotation`` ``(x, y, z)`` for an engine-sense axis-angle (the inverse of
+    :func:`object_euler_to_axis_angle`); identity for a zero or bad axis."""
+    p, r, y = axis_angle_to_euler(axis, angle)
+    return -p + 0.0, -r + 0.0, -y + 0.0
 
 
 # -- text <-> numbers ------------------------------------------------------------------------------
@@ -430,7 +464,7 @@ class ObjectOverride:
 
     def axis_angle(self) -> Optional[Tuple[Vec3, float]]:
         """The override rotation as an engine-sense axis-angle, None when no rotation was written."""
-        return None if self.euler is None else euler_to_axis_angle(*self.euler)
+        return None if self.euler is None else object_euler_to_axis_angle(*self.euler)
 
 
 @dataclass

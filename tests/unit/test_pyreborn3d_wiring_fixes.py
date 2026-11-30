@@ -47,8 +47,9 @@ def test_override_resolution_is_cached_per_version(monkeypatch):
     w.overrides.write_object(7, "eulerrotation", "0 0 1.25")
     eff = effective_object(w.objects[7], w.overrides.object(7))
     assert len(calls) == 51                       # a new version resolves again
+    # an object's euler z turns counter-clockwise: the engine's (0, 0, 1) at -1.25 (scene_overrides docstring)
     assert space.axis_angle_matrix(eff.axis, eff.angle) == pytest.approx(
-        space.axis_angle_matrix((0.0, 0.0, 1.0), 1.25))
+        space.axis_angle_matrix((0.0, 0.0, 1.0), -1.25))
 
 
 def test_cut_resolves_4096_overridden_objects_under_10ms():

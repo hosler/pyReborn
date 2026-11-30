@@ -453,6 +453,24 @@ def test_long_event_is_preempted_and_completes():
         cpu.append(c)
         assert time.monotonic() < deadline
     assert vm.this.get("n") == 3000                        # nothing cut short (~36k instructions)
-    assert rt.continuations > 0 and rt.scheduler.stats.preempted > 0
+    # spread over frames: preempted, then resumed by the next frames' passes (a pass runs every frame)
+    assert len(cpu) > 1 and rt.scheduler.stats.preempted > 0
     assert not rt.scheduler.suspended
     assert max(cpu) < 10.0
+
+
+def test_a_frame_without_frame_time_still_continues_a_preempted_event():
+    rt, t = real_clock_runtime()
+    vm = load(rt, "-Long", "function onCreated() { setTimer(0.05); } function onTimeout() {"
+              " for (temp.i = 0; temp.i < 3000; temp.i++) this.n++; this.done++; }")
+    deadline = time.monotonic() + 60
+    while not rt.scheduler.stats.preempted:
+        step(rt, t, 1 / 60)
+        assert time.monotonic() < deadline
+    continued = 0
+    while not vm.this.get("done"):
+        out, _c, _w = step(rt, t, 0.0)                 # no frame time: no timer moves, the event goes on
+        assert not out.ran_pass
+        continued += out.continued
+        assert time.monotonic() < deadline
+    assert continued > 0 and rt.continuations == continued and vm.this.get("n") == 3000

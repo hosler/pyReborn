@@ -177,8 +177,9 @@ def test_override_wins_while_set_over_later_ghost_updates():
     w.apply(GhostUpdated(5, 4, "GameObject", _gobj(name="ChildLink", position=(9.0, 9.0, 9.0))))
     eff = effective_object(w.objects[5], w.overrides.object(5))
     assert eff.position == (1.0, 2.0, 3.0) and eff.visible is False and eff.overridden
-    # yaw 1.5 is the engine's (0, 0, 1) turned by 1.5 (the sense set_own_transform sends), in whichever axis form
-    assert space.axis_angle_matrix(eff.axis, eff.angle) == pytest.approx(space.axis_angle_matrix((0.0, 0.0, 1.0), 1.5))
+    # an object's euler z 1.5 turns it counter-clockwise from above: the engine's (0, 0, 1) at -1.5 (the engine
+    # turns clockwise for a positive angle), in whichever axis form
+    assert space.axis_angle_matrix(eff.axis, eff.angle) == pytest.approx(space.axis_angle_matrix((0.0, 0.0, 1.0), -1.5))
     assert w.objects[5].position == (9.0, 9.0, 9.0)            # the ghost value is kept underneath
 
 

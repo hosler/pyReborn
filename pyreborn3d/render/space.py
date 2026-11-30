@@ -7,7 +7,9 @@ World conventions (the 3D server's):
   (``Terrain.origin``), heights in world units (``Terrain.height``).
 * A GameObject's rotation is an axis and an angle in radians. A positive angle about +z turns
   CLOCKWISE seen from above, the opposite of the right-handed rule, so :func:`axis_angle_matrix`
-  negates it.
+  negates it. A script's ``eulerrotation`` on an object turns the OTHER way (positive z is
+  counter-clockwise); it reaches this form only through
+  :func:`pyreborn3d.scripts.scene_overrides.object_euler_to_axis_angle`.
 
 Camera conventions: ``yaw`` 0 looks along +y, a positive yaw turns toward +x (clockwise from
 above); ``pitch`` 0 is level, positive looks up. Angles are radians. All matrices are the

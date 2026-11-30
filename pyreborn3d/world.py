@@ -391,8 +391,8 @@ class ResolvedOverride:
         if ov.euler is not None:
             e = _vec(ov.euler, 4.0 * math.pi)
             if e is not None:
-                from .scripts.scene_overrides import euler_to_axis_angle
-                axis, a = euler_to_axis_angle(*e)
+                from .scripts.scene_overrides import object_euler_to_axis_angle
+                axis, a = object_euler_to_axis_angle(*e)
                 if all(math.isfinite(c) for c in axis) and math.isfinite(a):
                     self.axis, self.angle = tuple(axis), float(a)  # type: ignore[assignment]
         self.scale: Optional[Vec3] = None
