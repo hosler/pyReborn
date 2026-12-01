@@ -163,3 +163,39 @@ def test_water_level_with_the_terrain_does_not_fight_it_at_the_shoreline():
     assert patch.std(axis=0).max() < 12, patch.std(axis=0)
     ground = base[ys, xs]
     assert (np.abs(patch - ground).sum(axis=1) > 30).mean() > 0.97
+
+
+# -- review fix: a water block that changes every frame must not rebuild every mesh every frame -------------------
+
+def test_rebuilds_are_limited_per_frame_and_the_longest_waiting_go_first():
+    from pyreborn3d.render import water
+    stale = [(1, 10), (2, 3), (3, 7), (4, -1), (5, 0), (6, 9)]
+    assert water.pick_rebuilds(stale, 4) == {4, 5, 2, 3}          # never built first, then oldest builds
+    assert water.pick_rebuilds(stale, 0) == set() and water.pick_rebuilds([], 4) == set()
+    assert len(water.pick_rebuilds([(i, -1) for i in range(100)], water.REBUILDS_PER_FRAME)) == water.REBUILDS_PER_FRAME
+
+
+def test_a_changing_water_ghost_rebuilds_a_few_meshes_a_frame_and_keeps_drawing_the_old_ones():
+    from pyreborn3d.render.renderer import OffscreenTarget, Renderer
+    world, h = _scene(True)
+    for i in range(20):
+        world.water[100 + i] = block(position=(-1010.0 + i, -1000.0, h - 1.0), scale=(5.0, 5.0, 1.0),
+                                     wave_magnitude=0.0, opacity=0.8, textures=("", "", "", "", ""))
+    ctx = _egl_context()
+    size = (160, 100)
+    cam = space.Camera(position=(-1000.0, -1040.0, h + 14.0), yaw=0.0, pitch=-0.5)
+    renderer = Renderer(ctx)
+    target = OffscreenTarget(ctx, size)
+    renderer.update_terrain(world.terrain)
+    renderer.water_rebuilds_per_frame = 3
+    built = []
+    for frame in range(12):
+        for i in range(20):                                       # every block changes every frame
+            world.water[100 + i].position = (-1010.0 + i, -1000.0 + frame * 0.01, h - 1.0)
+        renderer.render(world, cam, size, target.draw_target, [])
+        built.append(renderer.water_rebuilt)
+        if frame >= 7:
+            assert renderer.water_drawn == 21                     # every block that has a mesh keeps drawing
+    assert max(built) <= 3 and built[0] == 3
+    assert renderer.water_drawn <= 21
+    renderer.release()

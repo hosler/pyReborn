@@ -12,9 +12,13 @@ sections 3 and 4; scratchpad/3d-client/link-spec.md):
   ``heights.info`` is the server's material list, fetched over TCP by the asset path; it is not a cache of ours.
 
 The files are never trusted. A file is read only if it is a regular file (no symlink) of a bounded size, its
-name matches exactly, it inflates within the cap, decodes, and re-encodes to a chunk whose bytes are stable;
-anything else is dropped (and its file removed, since it can only be corrupt or planted). At most 256 files
-and :data:`MAX_FILE_BYTES` each are ever read, so the directory costs at most 256 x 32 KiB. Writes are atomic
+name matches exactly, it inflates within the cap, decodes, and re-encodes to exactly the bytes it holds (a
+file that is not stable under decode-and-encode would report a different stamp each session and be resent each
+time; :meth:`TerrainCache.store` writes the settled form for that reason); anything else is dropped (and its file removed, since it can only be corrupt or planted). At most 256 files
+and :data:`MAX_FILE_BYTES` each are ever read, so one server's directory costs at most 256 x 32 KiB, and all
+servers together at most :data:`TOTAL_CAP_BYTES`: at load, while the sum over the per-server directories next to
+this one is over the cap, the server whose newest file is oldest is dropped (never the one in use, and only
+files of our own name pattern). Writes are atomic
 (temp file, then rename), mode 0600, and skipped when the stored stamp already equals the new one.
 Every I/O error degrades to "no cache" for that chunk. Pure Python: no numpy, pygame or GL.
 """
@@ -32,6 +36,7 @@ from reborn_protocol.link3d.terrain import TerrainChunk, chunk_stamp, decode_chu
 
 CHUNKS_PER_SIDE = 16
 MAX_FILE_BYTES = 32 * 1024         # a canonical chunk compresses to well under this
+TOTAL_CAP_BYTES = 128 * 1024 * 1024    # the chunk files of all servers together (about 16 full servers)
 _NAME = re.compile(r"^heights(0|[1-9][0-9]?)-(0|[1-9][0-9]?)\.dat$")
 
 
@@ -52,6 +57,7 @@ class TerrainCache:
         self.discarded = 0                               # files refused at load
         self.written = 0
         self.write_errors = 0
+        self.evicted_servers = 0                         # other servers' directories dropped to stay under the cap
 
     @staticmethod
     def file_name(x: int, y: int) -> str:
@@ -65,6 +71,7 @@ class TerrainCache:
         self.stamps = {}
         if self.root is None:
             return out
+        self._evict_other_servers()
         try:
             names = sorted(os.listdir(self.root))[:4096]
         except OSError:
@@ -85,6 +92,44 @@ class TerrainCache:
             self.stamps[(x, y)] = stamp_of(chunk)
         return out
 
+    def _evict_other_servers(self) -> None:
+        """Keep the chunk files of all servers under TOTAL_CAP_BYTES, oldest server first (see the module doc)."""
+        root = self.root
+        try:
+            if root is None or root.parent.name != "levels3d" or len(root.parents) < 3:
+                return
+            servers = root.parents[2]
+            found = []
+            for entry in sorted(os.listdir(servers))[:1024]:
+                d = servers / entry / "levels3d" / "heights"
+                files = []
+                try:
+                    for name in os.listdir(d)[:4096]:
+                        if _NAME.match(name):
+                            st = os.lstat(d / name)
+                            if stat.S_ISREG(st.st_mode):
+                                files.append((d / name, st.st_size, st.st_mtime))
+                except OSError:
+                    continue
+                if files:
+                    found.append((max(f[2] for f in files), d, files))
+            total = sum(f[1] for _m, _d, files in found for f in files)
+            for _newest, d, files in sorted(found, key=lambda t: t[0]):
+                if total <= TOTAL_CAP_BYTES:
+                    break
+                if d == root:
+                    continue
+                for path, size, _mtime in files:
+                    self._remove(path)
+                    total -= size
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+                self.evicted_servers += 1
+        except OSError:
+            return
+
     @staticmethod
     def _read(path: Path) -> Optional[TerrainChunk]:
         try:
@@ -99,7 +144,7 @@ class TerrainCache:
             if plain is None:
                 return None
             chunk = decode_chunk(plain)
-            if decode_chunk(encode_chunk(chunk)) is None:      # the re-encoding must decode as well
+            if chunk is None or encode_chunk(chunk) != plain:   # not stable: it would report another stamp each session
                 return None
             return chunk
         except (OSError, DecodeError, ValueError, zlib.error, IndexError, OverflowError):
@@ -126,7 +171,16 @@ class TerrainCache:
             return False
         try:
             plain = canonical(chunk)
-        except (ValueError, IndexError, OverflowError):
+            settled = decode_chunk(plain)           # what a reload holds; the stored form must be its fixed point
+            if settled is None:
+                return False
+            again = canonical(settled)
+            if again != plain:
+                plain = again
+                twice = decode_chunk(plain)
+                if twice is None or canonical(twice) != plain:
+                    return False                    # never settles: not cached, the server resends it
+        except (ValueError, IndexError, OverflowError, DecodeError):
             return False
         stamp = chunk_stamp(plain)
         if self.stamps.get((x, y)) == stamp:

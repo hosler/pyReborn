@@ -256,7 +256,7 @@ class Play:
             if obj.class_name != "GameObject" or index == skip:
                 continue
             live.append(index)
-            out[index] = self.motion.position(index, obj.position, obj.angle, now)
+            out[index] = self.motion.position(index, obj.motion_target(), obj.angle, now, obj.jumps)
         self.motion.prune(live)
         return out
 

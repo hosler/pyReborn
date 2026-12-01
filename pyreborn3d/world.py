@@ -22,7 +22,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, FieldOfView,
                                     GhostCreated, GhostDeleted, GhostUpdated, LoginStep, Rejected, RemoteCommand,
                                     TerrainChunkReceived, TextChannelMessage)
-from reborn_protocol.link3d.objects import (CameraState, GameObjectState, SkyState, SunState, TerrainBlockState,
+from reborn_protocol.link3d.objects import (MOVETYPES, CameraState, GameObjectState, SkyState, SunState, TerrainBlockState,
                                             WaterBlockState)
 from reborn_protocol.link3d.terrain import HEIGHT_UNITS_PER_METRE, TerrainChunk
 
@@ -68,6 +68,11 @@ class WorldObject:
     flags: int = 0
     camera_mode: int = 0
     follow_ghost: int = -1
+    #: Section 6/7 (see :meth:`motion_target`): the movement type ("interpolate", "list", "rigid", or "" for none),
+    #: the position its movement data carries, and which of that and the section 5 transform arrived last.
+    movetype: str = ""
+    move_target: Optional[Vec3] = None
+    move_latest: bool = False
     raw_bit_length: int = 0   # for classes the link does not decode
 
     def load(self, state: Any, bit_length: int = 0) -> None:
@@ -80,7 +85,9 @@ class WorldObject:
             self.shape = clean_text(obj.shape, sanitize.NAME_MAX)
             self.skin = clean_text(obj.skin, sanitize.NAME_MAX)
             # a non-finite value keeps the previous one; magnitudes are clamped (see sanitize)
+            before = self.position
             self.position = sanitize.checked_vec3(obj.position, self.position, sanitize.POSITION_LIMIT)
+            self._load_movement(obj, self.position != before)
             self.axis = sanitize.checked_vec3(obj.axis, self.axis, 1.0)
             self.angle = sanitize.checked_angle(obj.angle, self.angle)
             self.scale = sanitize.checked_vec3(obj.scale, self.scale, sanitize.SCALE_LIMIT)
@@ -90,6 +97,32 @@ class WorldObject:
             self.flags = int(obj.flags) & 0xFFFFFFFF
         else:
             self.raw_bit_length = bit_length
+
+
+    def _load_movement(self, obj: Any, transform_changed: bool) -> None:
+        """Keep the movement type and the movement data's position. The object's own transform and the movement
+        position are two sources for where it is; the one that changed last is the target (a rigid object only
+        ever changes its movement data, a list object may carry the position in either)."""
+        kind = obj.movetype if getattr(obj, "has_movement", False) and obj.movetype in MOVETYPES else ""
+        self.movetype = kind
+        if not kind or not getattr(obj, "has_movement_data", False):
+            self.move_target, self.move_latest = None, False
+            return
+        target = sanitize.checked_vec3(obj.movement.position, self.move_target or self.position, sanitize.POSITION_LIMIT)
+        if self.move_target is None or target != self.move_target:
+            self.move_target, self.move_latest = target, True
+        elif transform_changed:
+            self.move_latest = False
+
+    def motion_target(self) -> Vec3:
+        """Where this object is going: the movement data's position when that is the latest word from the server
+        (movetype interpolate, rigid or list), else the section 5 position."""
+        return self.move_target if (self.move_latest and self.move_target is not None) else self.position
+
+    @property
+    def jumps(self) -> bool:
+        """movetype list: the real client jumps onto each target instead of gliding (lab, 5.12)."""
+        return self.movetype == "list"
 
 
 class Terrain:

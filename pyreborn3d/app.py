@@ -1,4 +1,10 @@
-"""The 3D client app: ``python -m pyreborn3d --host H --port P [--udp-only] [--account A]``.
+"""The 3D client app: ``python -m pyreborn3d`` opens the launcher (a server browser, see launcher.py), and
+``python -m pyreborn3d --host H --port P [--udp-only] [--account A]`` joins that server directly.
+
+Launcher: arrows or D-pad/left stick move, Enter or Cross joins, Esc or Circle goes back, F2/H or Triangle shows
+the servers that are not 3D (greyed, they cannot be joined), F5/R or Square asks the list server again, S or
+Left/Right on the first row toggles server shaders for the next connection (off by default). In a game, Ctrl+L
+or Options held for a second leaves it and returns to the launcher without restarting the process.
 
 A window (glfw, moderngl) showing the world the session receives, and a way to play in it.
 
@@ -44,6 +50,7 @@ from .controls import InputState, script_input
 from .terrain_cache import terrain_cache_dir
 from .demo import DEMOS, DemoScript, DemoStats
 from .gamepad import PAD_HINTS, GamepadMapper, GamepadSelector, merge_into
+from .launcher import LEAVE_BUTTON, HoldButton, is_leave_chord
 from .play import Frame, Play
 from .sanitize import clean_text
 from .session import Session3D
@@ -115,8 +122,9 @@ class AutoView:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pyreborn3d", description=__doc__.splitlines()[0])
-    p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, required=True, help="TCP port; with --udp-only the UDP port")
+    p.add_argument("--host", default=None, help="server host; with --port skips the launcher (default 127.0.0.1)")
+    p.add_argument("--port", type=int, default=None,
+                   help="TCP port; with --udp-only the UDP port. Without --host and --port the launcher opens")
     p.add_argument("--udp-only", action="store_true", help="link to host:port by UDP only (no TCP login)")
     p.add_argument("--account", default=None)
     p.add_argument("--password", default=None)
@@ -143,6 +151,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--server-shaders", action="store_true",
                    help="draw objects with the GLSL shaders server scripts assign (translated and validated "
                         "first, then compiled by your GPU driver); off by default")
+    p.add_argument("--no-listserver", action="store_true", help="launcher: do not ask the list server at start")
+    p.add_argument("--local-port", type=int, default=None, help="launcher: the Local row's port (default 14950)")
+    p.add_argument("--launcher-steps", metavar="STEPS", help="offscreen: script the launcher (see launcher_app.py)")
+    p.add_argument("--launcher-prefs-file", metavar="PATH", help="launcher: use this file for recent servers")
     p.add_argument("--settle", type=float, default=4.0,
                    help="screenshot: with ghosts but no control object, wait this long after the last new ghost")
     return p
@@ -397,14 +409,24 @@ def save_png(target, size: Tuple[int, int], path: str) -> None:
     pygame.image.save(pygame.image.frombytes(target.read_rgb(), size, "RGB", True), path)
 
 
-def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
+def standalone_context():
     import moderngl
+    ctx = moderngl.create_standalone_context(backend="egl", require=330)
+    print("GL renderer: %s | %s" % (ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
+    return ctx
+
+
+def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
+    return offscreen_play(args, session, standalone_context())
+
+
+def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> int:
+    """The offscreen game run on an existing context; the renderer, target and asset worker are released at the end."""
     from .render.renderer import OffscreenTarget, Renderer
 
     size = parse_size(args.size)
-    ctx = moderngl.create_standalone_context(backend="egl", require=330)
-    print("GL renderer: %s | %s" % (ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
     store = make_asset_store(args)
+    renderer = target = None
     try:
         renderer = Renderer(ctx, store, server_shaders=args.server_shaders)
         attach_textures(renderer, session)
@@ -534,6 +556,10 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
         return 0 if got_control or ghosts_only else 2
     finally:
         store.close()      # stops the asset worker
+        if renderer is not None:
+            renderer.release()
+        if target is not None:
+            target.release()
 
 
 class WindowScriptUI:
@@ -660,16 +686,16 @@ def first_button_centre(gui: Any) -> Optional[Tuple[int, int]]:
     return None
 
 
-def run_window(args: argparse.Namespace, session: Session3D) -> int:
+def open_window(args: argparse.Namespace):
+    """Init glfw, create the window and its GL context. (glfw, window, ctx), or None (reason printed)."""
     if os.environ.get("WAYLAND_DISPLAY") and "PYGLFW_LIBRARY_VARIANT" not in os.environ:
         os.environ["PYGLFW_LIBRARY_VARIANT"] = "wayland"
     import glfw
     import moderngl
-    from .render.renderer import Renderer
 
     if not glfw.init():
         print("glfw init failed", flush=True)
-        return 1
+        return None
     glfw.window_hint(glfw.CONTEXT_VERSION_MAJOR, 3)
     glfw.window_hint(glfw.CONTEXT_VERSION_MINOR, 3)
     glfw.window_hint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE)
@@ -680,12 +706,37 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     if not window:
         glfw.terminate()
         print("could not create a window", flush=True)
-        return 1
+        return None
     glfw.make_context_current(window)
     glfw.swap_interval(0)   # a hidden Wayland window never gets frame callbacks: vsync would block forever
     ctx = moderngl.create_context(require=330)
     print("window opened %dx%d; GL renderer: %s | %s"
           % (size[0], size[1], ctx.info["GL_RENDERER"], ctx.info["GL_VERSION"]), flush=True)
+    return glfw, window, ctx
+
+
+def close_window(glfw: Any, window: Any) -> None:
+    glfw.destroy_window(window)
+    glfw.terminate()
+
+
+def run_window(args: argparse.Namespace, session: Session3D) -> int:
+    opened = open_window(args)
+    if opened is None:
+        return 1
+    glfw, window, ctx = opened
+    try:
+        return play_in_window(glfw, window, ctx, args, session)[0]
+    finally:
+        close_window(glfw, window)
+
+
+def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, session: Session3D) -> Tuple[int, str]:
+    """The game loop in an open window. Returns (exit code, why it ended): "closed" (window closed, Esc or
+    Ctrl+Q, ``--seconds`` or the demo ended) or "leave" (Ctrl+L, or Options held on the gamepad). The window and
+    its context stay open; the renderer, its asset worker and GL objects are released here."""
+    from .render.renderer import Renderer
+    size = parse_size(args.size)
     renderer = Renderer(ctx, make_asset_store(args), server_shaders=args.server_shaders)
     attach_textures(renderer, session)
     camera = _make_camera(args)
@@ -705,6 +756,8 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     hud_at, hud = 0.0, []
     frame = Frame()
     quit_requested = False
+    leave_requested = False
+    leave_hold = HoldButton()
     held_glfw: set = set()            # glfw keys held now (for the scripts' keydown2)
     pad_offset = (0.0, 0.0)
     script_fit_at = -1e9
@@ -724,13 +777,16 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     def on_key(_win, key, _scancode, action, mods) -> None:
         """Edges only: the chat line, the mode and HUD keys. Held keys are polled each frame (and tracked here
         for the scripts)."""
-        nonlocal quit_requested
+        nonlocal quit_requested, leave_requested
         if action == glfw.RELEASE:
             held_glfw.discard(key)
         elif len(held_glfw) < 64:
             held_glfw.add(key)
         if action == glfw.PRESS and is_quit_chord(key, mods, glfw.KEY_Q, glfw.MOD_CONTROL):
             quit_requested = True
+            return
+        if action == glfw.PRESS and is_leave_chord(key, mods, glfw.KEY_L, glfw.MOD_CONTROL):
+            leave_requested = True
             return
         if not inp.chat.active and gui_route("key") == "gui" and ui.gui_key(key, action, mods):
             return                                   # the script GUI took it
@@ -804,7 +860,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
     try:
         if session.scripts is not None:
             ui = WindowScriptUI(session, args)
-        while not glfw.window_should_close(window) and not quit_requested:
+        while not glfw.window_should_close(window) and not quit_requested and not leave_requested:
             now = time.monotonic()
             dt = min(now - last, 0.1)
             last = now
@@ -834,6 +890,8 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
             if pad is not None:
                 reading = pad.poll(now)
                 pad_name = pad.device_name if reading is not None else ""
+                if leave_hold.update(reading is not None and reading.pressed(LEAVE_BUTTON), dt):
+                    leave_requested = True       # Options held (a tap still toggles the HUD)
                 pad_frame = pad_map.map(reading, dt, free_camera=frame.mode == "free")
                 if pad_frame.active:
                     auto.touched = True
@@ -897,13 +955,24 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                   session.world.own_position, play.chat_sent), flush=True)
     finally:
         renderer.release()      # also stops the asset worker
-        glfw.destroy_window(window)
-        glfw.terminate()
-    return 0 if session.control_seen else 2
+        glfw.set_input_mode(window, glfw.CURSOR, glfw.CURSOR_NORMAL)
+    return (0 if session.control_seen else 2), ("leave" if leave_requested else "closed")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.port is None and args.host is not None:
+        parser.error("--host needs --port (or give neither to open the launcher)")
+    if args.port is None:                                  # no server named: the launcher
+        if args.launcher_steps:
+            if not args.screenshot_dir:
+                parser.error("--launcher-steps needs --screenshot-dir")
+            from .launcher_app import run_offscreen_script
+            return run_offscreen_script(args)
+        from .launcher_app import run_window_app
+        return run_window_app(args)
+    args.host = args.host or "127.0.0.1"
     t0 = time.monotonic()
     from .bot import _credentials
     account, password = _credentials(args)
@@ -916,7 +985,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.no_scripts:
         session.start_scripts()
     try:
-        return run_offscreen(args, session) if (args.screenshot or args.screenshot_dir) else run_window(args, session)
+        if args.screenshot or args.screenshot_dir:
+            return run_offscreen(args, session)
+        from .launcher_app import run_window_app
+        return run_window_app(args, first=session)         # Ctrl+L in this game opens the launcher
     finally:
         session.close()
 

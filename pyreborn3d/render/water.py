@@ -148,3 +148,17 @@ def wave_height(surf: WaterSurface, x: float, y: float, t: float) -> float:
     """The documented surface height at world (x, y) at time ``t`` (the shader's formula, for tests)."""
     return surf.height + WAVE_AMPLITUDE * surf.wave * (math.sin(WAVE_W * t + WAVE_K * x)
                                                        + math.sin(WAVE_W * t + WAVE_K * y))
+
+
+#: Water meshes (re)built in one frame at most. A block that changes every frame would otherwise rebuild all of
+#: its (up to MAX_WATER_BLOCKS) meshes of a few thousand vertices each, every frame; the others keep drawing their
+#: previous mesh until their turn.
+REBUILDS_PER_FRAME = 4
+
+
+def pick_rebuilds(stale: Any, limit: int = REBUILDS_PER_FRAME) -> set:
+    """Which stale blocks may rebuild this frame: ``stale`` is (index, frame its mesh was built, -1 for none) pairs;
+    the blocks never built come first (nothing to draw until they are), then the longest-waiting, at most
+    ``limit`` in all."""
+    ranked = sorted(stale, key=lambda t: (t[1] >= 0, t[1], t[0]))
+    return {index for index, _built in ranked[:max(int(limit), 0)]}

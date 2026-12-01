@@ -38,7 +38,7 @@ from ..sanitize import clamp_floats, clean_text, finite
 from ..world import (DEFAULT_AMBIENT, DEFAULT_LIGHT_TO, DEFAULT_SKY_RGB, DEFAULT_VISIBLE_DISTANCE,
                      EffectiveEnvironment, EffectiveObject, effective_environment, effective_object,
                      resolved_override)
-from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, shape_color
+from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, draws_tag, part_appearance, shape_color
 from .terrain_mesh import TEXTURE_SQUARES, build_chunk_mesh, textured_groups, with_neighbours
 from .text import render_block, render_text
 
@@ -193,8 +193,7 @@ void main() {
     vec4 base = vec4(u_color, 1.0);
     if (u_use_tex > 0.5) {
         vec4 t = texture(u_tex, v_uv);
-        if (t.a < 0.5) discard;          // alpha is a cut-out only (0 = hole), never blended
-        base = vec4(t.rgb, 1.0);   // a textured material draws its image, not its colour
+        base = vec4(t.rgb, 1.0);   // a textured material draws its image, not its colour; alpha is ignored (lab)
     }
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) n = -n;         // shapes are drawn two-sided
@@ -455,6 +454,10 @@ class Renderer:
         self._hud: Optional[Tuple[moderngl.Texture, int, int]] = None
         #: world index -> (mesh key, mesh) of the water blocks drawn last frame
         self._water: Dict[int, Tuple[Any, _Mesh]] = {}
+        self._water_built: Dict[int, int] = {}       # frame number each block's mesh was last built in
+        self._water_frame = 0
+        self.water_rebuilds_per_frame = water_mod.REBUILDS_PER_FRAME
+        self.water_rebuilt = 0                       # meshes built in the last frame
         self.water_drawn = 0
         #: seconds for the wave phase; replaceable (tests pin it)
         self.water_clock = time.monotonic
@@ -658,6 +661,7 @@ class Renderer:
         live = {s.index for s in surfs}
         for index in [i for i in self._water if i not in live]:
             self._water.pop(index)[1].release()
+            self._water_built.pop(index, None)
         if not surfs:
             return
         ctx, prog = self.ctx, self.water_prog
@@ -675,14 +679,24 @@ class Renderer:
         ctx.disable(moderngl.CULL_FACE)               # seen from below as well
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
         ctx.depth_mask = False
+        self._water_frame += 1
+        stale = [(s.index, self._water_built.get(s.index, -1)) for s in surfs
+                 if self._water.get(s.index) is None or self._water[s.index][0] != s.key()]
+        may_build = water_mod.pick_rebuilds(stale, self.water_rebuilds_per_frame)
+        self.water_rebuilt = 0
         for surf in surfs:
             hit = self._water.get(surf.index)
             if hit is None or hit[0] != surf.key():
-                if hit is not None:
-                    hit[1].release()
-                verts, idx = water_mod.surface_mesh(surf)
-                hit = (surf.key(), _Mesh(ctx, prog, verts, idx, layout=("3f", ("in_pos",))))
-                self._water[surf.index] = hit
+                if surf.index in may_build:
+                    if hit is not None:
+                        hit[1].release()
+                    verts, idx = water_mod.surface_mesh(surf)
+                    hit = (surf.key(), _Mesh(ctx, prog, verts, idx, layout=("3f", ("in_pos",))))
+                    self._water[surf.index] = hit
+                    self._water_built[surf.index] = self._water_frame
+                    self.water_rebuilt += 1
+                elif hit is None:
+                    continue                  # nothing to draw for it yet; its turn comes
             tex = self.gpu.texture(surf.texture) if surf.texture else None
             if tex is not None:
                 tex.repeat_x = tex.repeat_y = True
@@ -943,7 +957,9 @@ class Renderer:
         self.ctx.disable(moderngl.CULL_FACE)
         for part in shape.parts:
             tex = self.gpu.texture(part.texture) if part.texture else None
-            _set(prog, "u_color", part.color)
+            colour, use_tex = part_appearance(part.color, part.texture, tex.size if tex is not None else None)
+            tex = tex if use_tex else None
+            _set(prog, "u_color", colour)
             _set(prog, "u_use_tex", 1.0 if tex is not None else 0.0)
             if tex is not None:
                 tex.repeat_x = tex.repeat_y = True
@@ -960,7 +976,7 @@ class Renderer:
         for obj in objects:
             if self.labels_drawn >= MAX_LABELS:
                 break
-            if obj.index == self._view.own_index:
+            if obj.index == self._view.own_index or not draws_tag(obj.name):
                 continue
             pos = self._pose(obj)[0]
             _bs, _lift, half = self._box_geometry(obj)
@@ -1129,6 +1145,14 @@ class OffscreenTarget:
     @property
     def draw_target(self) -> moderngl.Framebuffer:
         return self.msaa if self.msaa is not None else self.plain
+
+    def release(self) -> None:
+        for fbo in (self.msaa, self.plain):
+            if fbo is not None:
+                for attachment in list(fbo.color_attachments) + ([fbo.depth_attachment] if fbo.depth_attachment else []):
+                    attachment.release()
+                fbo.release()
+        self.msaa = None
 
     def read_rgb(self) -> bytes:
         """Pixels, bottom row first (GL order)."""

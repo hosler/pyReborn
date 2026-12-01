@@ -508,3 +508,83 @@ def test_saved_script_time_is_borrowed_by_a_later_frame_up_to_the_bank_and_no_fu
     sched._spent = base * 3
     sched.begin_step()
     assert sched.bank == 0.0
+
+
+# -- review fixes: slow builtins must not stretch a slice, and the frame-cost bounds stay tight -----------------
+
+#: Strings of 20 KB with a builtin that costs time proportional to its size, run at 100000 iterations a pass.
+SLOW_BUILTINS = ("function onCreated() { setTimer(0.016); this.s = \"\"; "
+                 "for (temp.i = 0; temp.i < 2000; temp.i++) this.s = this.s @ \"abcdefghij\"; }"
+                 "function onTimeout() { setTimer(0.016); for (temp.i = 0; temp.i < 100000; temp.i++) "
+                 "{ temp.a = this.s.replace(\"a\",\"bb\"); temp.b = this.s.tokenize(\"a\"); } }")
+#: The budget is 6 ms a frame on average; one clock read of overshoot at the adapted interval is well under 1.5 ms.
+SLOW_MEDIAN_BOUND_MS = 7.5
+
+
+def _run_frames(src, frames, warm=0):
+    rt, t = real_clock_runtime()
+    assert rt.gs2.load_bytecode("weapon", "-X", compile_gs2(src)) is not None
+    rows = []
+    for i in range(frames):
+        bank = rt.scheduler.bank
+        out, cpu, wall = step(rt, t)
+        if i >= warm:
+            rows.append((cpu, wall, bank))
+    return rt, rows
+
+
+def test_slow_builtins_do_not_stretch_the_slice():
+    """Reading the clock every 512 instructions let 512 calls of a size-dependent builtin (replace, tokenize on a
+    20 KB string) run between two reads: frames held 11 ms where the 64-instruction interval held 6.4 ms."""
+    rt, rows = _run_frames(SLOW_BUILTINS, 50, warm=8)
+    cpu = sorted(r[0] for r in rows)
+    print("\nslow builtins, CPU ms: median %.2f max %.2f (wall median %.2f)" % (
+        cpu[len(cpu) // 2], cpu[-1], sorted(r[1] for r in rows)[len(rows) // 2]))
+    assert cpu[len(cpu) // 2] <= SLOW_MEDIAN_BOUND_MS
+    assert cpu[-1] <= 2 * r3d.PASS_SECONDS * 1000 + 2.0            # a banked frame: budget + bank + a small overshoot
+
+
+def test_cheap_scripts_keep_the_long_clock_interval():
+    sched = r3d.PassScheduler(lambda: 0.0)
+    with sched.slice("fresh") as child:
+        assert child.CHECK_EVERY == r3d.CHECK_EVERY_OPS >= 256        # no history: assumed cheap
+    ticks = [0.0]
+    sched = r3d.PassScheduler(lambda: ticks[0])
+    for _ in range(3):                                                # 200000 instructions in 1 ms: cheap
+        with sched.slice("cheap") as child:
+            child.charge(200_000 - 1)
+            ticks[0] += 0.001
+    with sched.slice("cheap") as child:
+        assert child.CHECK_EVERY == r3d.CHECK_EVERY_OPS
+
+
+def test_a_slow_script_gets_a_short_clock_interval_and_a_cheap_one_later_forgets_it_slowly():
+    ticks = [0.0]
+    sched = r3d.PassScheduler(lambda: ticks[0])
+    with sched.slice("slow") as child:
+        child.charge(1000 - 1)
+        ticks[0] += 0.002                                              # 1000 instructions took 2 ms: 2 us each
+    with sched.slice("slow") as child:
+        assert child.CHECK_EVERY <= 128                                # about 0.25 ms between reads
+        child.charge(100_000 - 1)
+        ticks[0] += 0.001                                              # one cheap slice does not undo it
+    with sched.slice("slow") as child:
+        assert child.CHECK_EVERY <= 128
+
+
+def test_frames_that_borrow_from_the_bank_and_frames_that_do_not_are_bounded_separately():
+    """With the budget bank a frame may spend up to twice the budget; the others stay at the budget. One bound for
+    both (20 ms) hid regressions in either."""
+    rt, rows = _run_frames(SPIN, 90, warm=6)
+    budget_ms = r3d.PASS_SECONDS * 1000
+    borrowed = [r[0] for r in rows if r[2] > 0]
+    plain = [r[0] for r in rows if r[2] <= 0]
+    total = sum(r[0] for r in rows)
+    print("\nborrowing frames: n=%d max %.2f CPU ms; others: n=%d max %.2f; total %.1f ms over %d frames" % (
+        len(borrowed), max(borrowed or [0]), len(plain), max(plain or [0]), total, len(rows)))
+    assert borrowed and plain, "the run must contain both kinds of frame"
+    assert max(borrowed) <= 2 * budget_ms + 2.0                    # 12 ms of budget plus 2 ms of overshoot (about 12.2 measured)
+    assert max(plain) <= budget_ms + 2.0                            # about 6.3 measured
+    # one second of frames costs about the average budget a frame, not the borrowing maximum
+    per_second = total / len(rows) * (1.0 / SCRIPT_STEP)
+    assert per_second <= budget_ms * (1.0 / SCRIPT_STEP) * 1.35

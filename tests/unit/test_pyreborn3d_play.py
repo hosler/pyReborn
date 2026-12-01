@@ -537,7 +537,8 @@ def test_play_without_control_object_returns_an_uncontrolled_frame():
     s = FakeSession()
     s.world.control_object = None
     s.world.objects = {7: SimpleNamespace(class_name="GameObject", position=(1.0, 2.0, 3.0), angle=0.0, index=7,
-                                          chat="", nickname="", name="x")}
+                                          chat="", nickname="", name="x", motion_target=lambda: (1.0, 2.0, 3.0),
+                                          jumps=False)}
     f = play.Play(s).tick(0.02, 0.0)
     assert not f.controlled and 7 in f.poses
 
@@ -742,7 +743,7 @@ def test_pure_modules_import_no_graphics_or_numpy():
 
 def _camera(s, position, mode, index=5):
     s.world.objects[index] = SimpleNamespace(index=index, class_name="Camera", position=position, camera_mode=mode,
-                                             follow_ghost=-1)
+                                             follow_ghost=-1, motion_target=lambda: position, jumps=False)
     s.world.camera_index = index
 
 

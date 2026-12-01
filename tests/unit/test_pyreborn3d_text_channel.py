@@ -191,3 +191,53 @@ def test_other_kinds_still_change_nothing_here(kind):
     rt, _t = make_runtime()
     rt.on_text_message(tp.WireText("", kind, "x", b"data"))
     assert rt.text_flags_set == 0 and rt.text_triggers == 0
+
+
+# -- review fixes: name slots are released on every delete path, and flag lines are rate limited -------------------
+
+def test_a_flag_deleted_over_the_tcp_path_frees_its_name_slot():
+    """The 256-name cap counted names that were later deleted, so flags could be refused for the rest of the session."""
+    rt, t = make_runtime()
+    for i in range(r3.TEXT_FLAGS_MAX):
+        rt.on_text_message(tp.build_set("serverr.g%d" % i, "1"))
+        t[0] += 0.05                                            # slowly enough that the rate limit never applies
+    assert rt.text_flags_set == r3.TEXT_FLAGS_MAX
+    rt.on_text_message(tp.build_set("serverr.one_too_many", "1"))
+    assert rt.text_flags_refused == 1
+    rt.receive_flag_del("serverr.g0")                           # the TCP flag-delete packet
+    rt.on_text_message(tp.build_set("serverr.fresh", "1"))
+    assert rt.text_flags_refused == 1 and rt.text_flags_set == r3.TEXT_FLAGS_MAX + 1
+    assert len(rt._text_flags) == r3.TEXT_FLAGS_MAX
+
+
+def test_a_flag_set_to_nothing_and_unset_lines_both_free_their_slot():
+    rt, t = make_runtime()
+    rt.on_text_message(tp.build_set("serverr.a", "1"))
+    rt.on_text_message(tp.build_unset("serverr.a"))
+    assert "serverr.a" not in rt._text_flags
+    rt.on_text_message(tp.build_server_events([tp.ServerFlagLine("serverr.b=1")]))
+    rt.receive_flag_del("serverr.b")
+    assert "serverr.b" not in rt._text_flags
+
+
+def test_flag_lines_are_rate_limited_like_triggers_and_refill():
+    rt, t = make_runtime()
+    burst = r3.TEXT_FLAG_BURST
+    sent = 0
+    for batch in range(burst // 30 + 3):
+        lines = [tp.ServerFlagLine("serverr.r%d=1" % ((sent + i) % 200)) for i in range(30)]
+        sent += 30
+        rt.on_text_message(tp.build_server_events(lines))
+    assert rt.text_flags_set + rt.text_flags_unset <= burst + 1
+    assert rt.text_flags_refused >= sent - burst - 1
+    refused = rt.text_flags_refused
+    t[0] += 1.0                                                  # a second refills FLAGS_PER_SECOND tokens
+    rt.on_text_message(tp.build_set("serverr.after", "1"))
+    assert rt.text_flags_refused == refused and "serverr.after" in rt._text_flags
+
+
+def test_the_unset_line_costs_a_token_too():
+    rt, t = make_runtime()
+    for _ in range(r3.TEXT_FLAG_BURST + 50):
+        rt.on_text_message(tp.build_unset("serverr.x"))
+    assert rt.text_flags_unset <= r3.TEXT_FLAG_BURST + 1 and rt.text_flags_refused >= 49

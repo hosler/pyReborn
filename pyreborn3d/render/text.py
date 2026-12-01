@@ -23,6 +23,11 @@ def _font(size: int):
     return font
 
 
+def font(size: int):
+    """The client's text font at ``size`` (shared with the launcher's drawing)."""
+    return _font(size)
+
+
 def _blank() -> Tuple[int, int, bytes]:
     return 1, 1, bytes(4)
 

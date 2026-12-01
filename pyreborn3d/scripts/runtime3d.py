@@ -144,6 +144,17 @@ GRACE_SECONDS = 0.002
 #: Instructions between two clock reads of a slice (see PassScheduler.slice). About 0.2-0.4 ms of
 #: script time, so a slice ends at most that much past its deadline.
 CHECK_EVERY_OPS = 512
+#: The interval is that long only for a script whose instructions are cheap. A builtin or string operation
+#: that costs time in proportion to its operands (replace, tokenize on a 20 KB string) is one instruction, so
+#: 512 of them can run between two clock reads. The scheduler therefore measures each script's instructions
+#: per second over its last slices and reads the clock about every CHECK_TARGET_S of script time, at
+#: least every CHECK_MIN_OPS instructions, using the slowest of the last RATE_HISTORY slices that ran at
+#: least RATE_MIN_OPS instructions.
+CHECK_TARGET_S = 0.00025
+CHECK_MIN_OPS = 16
+RATE_HISTORY = 4
+RATE_MIN_OPS = 200
+RATE_KEYS_MAX = 256
 #: Used-up slices, or instructions, of one event that count as a strike (an event that long is
 #: looping; the hosted server's longest event is ~28k instructions, ~16 slices here).
 LONG_EVENT_SLICES = 40
@@ -164,6 +175,10 @@ TEXT_FLAG_VALUE_MAX = 512
 TEXT_FLAGS_MAX = 256
 TEXT_LINES_PER_MESSAGE = 64
 TEXT_TRIGGERS_PER_SECOND = 20.0
+#: Flag lines (set and unset alike) are rate limited the same way: a burst that holds the login-time dump of
+#: every flag (twice the name cap), then this many a second.
+TEXT_FLAG_BURST = 2 * TEXT_FLAGS_MAX
+TEXT_FLAGS_PER_SECOND = 100.0
 #: The same flag or trigger arriving over both the TCP session and the text channel within this long
 #: is one event (see :class:`RecentCopies`).
 DUPLICATE_WINDOW_S = 0.5
@@ -205,6 +220,7 @@ class PassScheduler:
         self._event_slices: Dict[Any, int] = {}
         self._event_ops: Dict[Any, int] = {}
         self._resume_at: Dict[Any, int] = {}
+        self._rates: Dict[Any, Deque[float]] = {}   # per script: instructions a second of its recent slices
         self.suspended: Set[Any] = set()
         self.deferred: Deque[Tuple[Any, str, tuple]] = deque()
         self.on_suspend: Optional[Callable[[Any], None]] = None
@@ -264,16 +280,36 @@ class PassScheduler:
         # pure-prefix steps then fall back to one instruction at a time and every 64th
         # instruction re-bills the chain. Reading the clock every CHECK_EVERY_OPS keeps those
         # fast paths on (about twice the speed on the hosted player script).
-        child.CHECK_EVERY = CHECK_EVERY_OPS
-        child._until_check = CHECK_EVERY_OPS
+        every = self.check_interval(key)
+        child.CHECK_EVERY = every
+        child._until_check = every
         self.stats.slices += 1
         started = self.clock()
         try:
             with child.active():
                 yield child
         finally:
-            self._spent += max(0.0, self.clock() - started)
+            elapsed = max(0.0, self.clock() - started)
+            self._spent += elapsed
+        self._note_rate(key, child.used + child.overrun, elapsed)
         self._account(key, child)
+
+    def check_interval(self, key: Any) -> int:
+        """Instructions between two clock reads for the next slice of ``key`` (see CHECK_EVERY_OPS)."""
+        rates = self._rates.get(key)
+        if not rates:
+            return CHECK_EVERY_OPS
+        return max(CHECK_MIN_OPS, min(CHECK_EVERY_OPS, int(min(rates) * CHECK_TARGET_S)))
+
+    def _note_rate(self, key: Any, ops: int, elapsed: float) -> None:
+        if ops < RATE_MIN_OPS or elapsed <= 0.0:
+            return
+        rates = self._rates.get(key)
+        if rates is None:
+            if len(self._rates) >= RATE_KEYS_MAX:
+                self._rates.clear()
+            rates = self._rates[key] = deque(maxlen=RATE_HISTORY)
+        rates.append(ops / elapsed)
 
     def _account(self, key: Any, child: ExecutionBudget) -> None:
         # A slice starts only with a whole slice left of the frame (room()), so a used-up slice
@@ -641,6 +677,8 @@ class ScriptRuntime3D:
         self._text_flags: Set[str] = set()
         self._trigger_tokens = TEXT_TRIGGERS_PER_SECOND
         self._trigger_refill_at = monotonic()
+        self._flag_tokens = float(TEXT_FLAG_BURST)
+        self._flag_refill_at = monotonic()
         self.text_flags_set = 0
         self.text_flags_unset = 0
         self.text_flags_refused = 0
@@ -705,6 +743,9 @@ class ScriptRuntime3D:
         return True
 
     def receive_flag_del(self, name: str) -> None:
+        """A server flag deleted (the TCP packet, or an ``unset`` of the text channel): its name's slot in the
+        text channel's bounded name set is released, whichever path set it."""
+        self._text_flags.discard(name)
         self.gs1.recv_flag_del(name)
 
     def _on_text_events(self, msg: Any, kind: str) -> None:
@@ -726,7 +767,20 @@ class ScriptRuntime3D:
                 elif isinstance(line, textproto.ServerTriggerLine):
                     self._text_trigger(line)
 
+    def _take_flag_token(self) -> bool:
+        now = self._monotonic()
+        self._flag_tokens = min(float(TEXT_FLAG_BURST), self._flag_tokens
+                                + max(0.0, now - self._flag_refill_at) * TEXT_FLAGS_PER_SECOND)
+        self._flag_refill_at = now
+        if self._flag_tokens < 1.0:
+            return False
+        self._flag_tokens -= 1.0
+        return True
+
     def _text_flag(self, name: str, value: str) -> None:
+        if not self._take_flag_token():
+            self.text_flags_refused += 1
+            return
         if (len(name) > TEXT_FLAG_NAME_MAX or len(value) > TEXT_FLAG_VALUE_MAX
                 or (name not in self._text_flags and len(self._text_flags) >= TEXT_FLAGS_MAX)):
             self.text_flags_refused += 1
@@ -736,10 +790,9 @@ class ScriptRuntime3D:
             self.text_flags_set += 1
 
     def _text_unflag(self, name: str) -> None:
-        if len(name) > TEXT_FLAG_NAME_MAX:
+        if len(name) > TEXT_FLAG_NAME_MAX or not self._take_flag_token():
             self.text_flags_refused += 1
             return
-        self._text_flags.discard(name)
         self.receive_flag_del(name)
         self.text_flags_unset += 1
 

@@ -366,12 +366,16 @@ class WarpState(StateComponent):
         'awaiting_warp_confirm', 'local_level_transition',
         'local_level_transition_epoch', 'local_level_transition_started',
         'local_level_transition_direction', 'plain_level_change_epoch',
-        'warp_fallback', 'warp_echo'})
+        'warp_fallback', 'warp_echo', 'pending_scope_warps'})
 
     def __init__(self):
         # Destination of a client-initiated warp awaiting the server's
         # authoritative PLO_LEVELNAME confirmation (see warp_to_level).
         self.awaiting_warp_confirm = ""
+        # Original-client flow only: (destination, monotonic() at send) of each warp sent whose entry stream
+        # has not started, oldest first. The level scope moves to the first of them when a board packet arrives
+        # (Client.enter_pending_scope), as the reference enters a level when the destination's board arrives.
+        self.pending_scope_warps: List[Tuple[str, float]] = []
         # A client-initiated, standalone level change whose destination board
         # has not become the active board yet.  This is deliberately separate
         # from level_scope: gmap neighbour streaming changes that field

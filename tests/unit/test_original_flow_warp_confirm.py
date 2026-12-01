@@ -154,9 +154,107 @@ def test_a_requested_warp_without_a_warp_packet_files_the_board_under_its_destin
     assert set(client.levels["b.nw"]) == {9}
 
 
-def test_a_rejected_requested_warp_puts_the_scope_back_on_the_original_flow():
+def test_a_rejected_requested_warp_leaves_the_scope_on_the_level_we_never_left():
     client = _client()
     assert client.warp_to_level("b.nw", 12.0, 14.0)
-    assert client._level_scope == "b.nw"
+    assert client._level_scope == "a.nw"                 # the destination's stream has not started
     client._handle_packet(PacketID.PLO_WARPFAILED, b"b.nw")
     assert client._level_scope == "a.nw" and client._npc_level == "a.nw"
+    assert client._pending_scope_warps == []
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(7))       # a.nw's own refresh stays a.nw's
+    assert set(client.levels["a.nw"]) == {7} and "b.nw" not in client.levels
+
+
+# -- the level scope follows the destination's stream, not the warp packet we send ---------------------------------
+
+def test_data_of_the_level_being_left_still_arrives_after_the_send_and_stays_its_own():
+    """The reference records the requested destination when it sends (TClient.cpp:1321) but enters the level when
+    the destination's board arrives (TClient.cpp:3811-3831). Props of the old level still in flight must not be
+    filed under the destination."""
+    client = _client()
+    client._npc_level = "a.nw"
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    _npc(client, 51, 7.0)                                  # still level a's, sent before the server saw the warp
+    assert client._npc_level == "a.nw"
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(9))
+    assert client._level_scope == "b.nw" and client._npc_level == "b.nw"
+    assert set(client.levels["a.nw"]) == {1} and set(client.levels["b.nw"]) == {9}
+    assert client._pending_scope_warps == []
+
+
+def test_a_server_that_ignores_the_warp_never_moves_the_scope():
+    client = _client()
+    client._npc_level = "a.nw"
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    client._handle_packet(PacketID.PLO_NPCPROPS, b"")      # traffic that says nothing about the warp
+    client._handle_packet(PacketID.PLO_LEVELLINK, b"")
+    assert client._level_scope == "a.nw" and client._npc_level == "a.nw"
+    assert "b.nw" not in client.levels
+
+
+def test_back_to_back_warps_file_each_stream_under_its_own_destination_in_order():
+    """A to B to C sent before either answer: B's board is B's, then C's board is C's (the old code filed B's
+    under C)."""
+    client = _client()
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    assert client.warp_to_level("c.nw", 8.0, 9.0)
+    assert [level for level, _t in client._pending_scope_warps] == ["b.nw", "c.nw"]
+    assert client._level_scope == "a.nw"
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(9))              # B's stream
+    assert client._level_scope == "b.nw" and set(client.levels["b.nw"]) == {9}
+    assert "c.nw" not in client.levels
+    assert set(client.tiles) == {1}                                         # c is where we are heading, not b
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(11))             # C's stream
+    assert client._level_scope == "c.nw" and set(client.levels["c.nw"]) == {11}
+    assert set(client.tiles) == {11} and set(client.levels["b.nw"]) == {9} and set(client.levels["a.nw"]) == {1}
+    assert client._pending_scope_warps == []
+
+
+def test_an_empty_board_for_a_held_level_also_starts_the_destination_stream():
+    client = _client()
+    client.warp_to_level("b.nw", 12.0, 14.0)
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(9))
+    client.warp_to_level("a.nw", 12.0, 14.0)
+    assert client._level_scope == "b.nw"
+    client._handle_packet(PacketID.PLO_LEVELBOARD, b"")
+    assert client._level_scope == "a.nw" and client._npc_level == "a.nw"
+    assert client._tiles_level_name == "a.nw" and set(client.tiles) == {1}
+
+
+def test_a_stale_pending_destination_expires():
+    client = _client()
+    client.warp_to_level("b.nw", 12.0, 14.0)
+    client._pending_scope_warps = [(lvl, t - 60.0) for lvl, t in client._pending_scope_warps]
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(7))             # a late refresh of the level we are in
+    assert client._level_scope == "a.nw" and set(client.levels["a.nw"]) == {7} and "b.nw" not in client.levels
+
+
+def test_a_server_warp_naming_the_destination_consumes_its_pending_entry():
+    client = _client()
+    client.warp_to_level("b.nw", 12.0, 14.0)
+    client._handle_packet(PacketID.PLO_PLAYERWARP, _warp("b.nw"))
+    assert client._level_scope == "b.nw" and client._pending_scope_warps == []
+
+
+def test_a_refusal_drops_only_its_own_pending_destination():
+    client = _client()
+    client.warp_to_level("b.nw", 12.0, 14.0)
+    client.warp_to_level("c.nw", 8.0, 9.0)
+    client._handle_packet(PacketID.PLO_WARPFAILED, b"c.nw")
+    assert [level for level, _t in client._pending_scope_warps] == ["b.nw"]
+
+
+def test_the_modern_flow_is_untouched_by_the_pending_queue():
+    client = Client("localhost", 14900, version="6.037")
+    client._protocol = _Stub()
+    client._authenticated = True
+    client._handle_packet(PacketID.PLO_LEVELNAME, b"a.nw")
+    client._current_level_name = "a.nw"
+    client.player.level = "a.nw"
+    client.tiles = [1] * 4096
+    client.levels["a.nw"] = client.tiles
+    client._tiles_level_name = "a.nw"
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    assert client._pending_scope_warps == [] and client._level_scope == "a.nw"
+    client._handle_packet(PacketID.PLO_LEVELNAME, b"b.nw")
+    assert client._level_scope == "b.nw"

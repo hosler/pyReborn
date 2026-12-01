@@ -202,16 +202,14 @@ class WarpMixin:
             self._restore_failed_warp("send_failed")
             return False
         if self._original_flow and not hop and not in_grid(self.gmap_grid, level_name):
-            # The original-client flow announces no level name after the first level,
-            # and the server need not send a PLO_PLAYERWARP for a warp the client asked
-            # for. The reference client names the entered level by the destination it
-            # sent (m_player_unknown146, TClient.cpp:1321; TPlayer::enterServerLevel
-            # uses it, TPlayer.cpp:929), so the stream that follows belongs to it: the
-            # board must not be filed under the level we left, which would replace that
-            # level's cached board. A rejection puts the scope back (_restore_failed_warp).
-            self._level_scope = level_name
-            self._level_scope_segment = level_name
-            self._npc_level = level_name
+            # The original-client flow announces no level name after the first level, and the
+            # server need not send a PLO_PLAYERWARP for a warp the client asked for. The reference
+            # client records the requested destination when it sends (m_player_unknown146,
+            # TClient.cpp:1321) but ENTERS the level when the destination's board arrives
+            # (scriptfun_client_setlevelboard, TClient.cpp:3811-3831 -> enterServerLevel,
+            # TPlayer.cpp:929). Data of the level being left may still be in flight, and a server
+            # may ignore the warp, so the scope waits for that board (enter_pending_scope).
+            self._queue_scope_warp(level_name)
         # The warp ends this tick's movement (see Client.movement_batch).
         self.end_tick_movement()
         # A level we hold is entered at once: the reference client sends the
@@ -305,6 +303,45 @@ class WarpMixin:
         self._local_level_transition = ""
         self._local_level_transition_epoch += 1
 
+    #: How long a sent warp may wait for its destination's board before the entry is forgotten.
+    PENDING_SCOPE_MAX_AGE_S = 15.0
+
+    def _queue_scope_warp(self, level_name: str) -> None:
+        if same_level(level_name, self._level_scope_segment) and not self._pending_scope_warps:
+            return                      # already in that level's scope: nothing will move
+        if len(self._pending_scope_warps) >= 8:
+            del self._pending_scope_warps[0]
+        self._pending_scope_warps.append((level_name, self.clock.frame_now()))
+
+    def _drop_pending_scope(self, level_name: str) -> None:
+        """Forget the oldest pending destination named ``level_name`` (a refusal, or a server warp that
+        already confirmed it)."""
+        for i, (level, _t) in enumerate(self._pending_scope_warps):
+            if same_level(level, level_name):
+                del self._pending_scope_warps[i]
+                return
+
+    def enter_pending_scope(self) -> None:
+        """A board packet is the first packet of an entry stream on the original-client flow (the server
+        sends the board, or an empty one for a level the client holds, before anything else of the new
+        level: PlayerClientOriginal::sendStaticLevelData). Move the level scope to the oldest pending
+        destination, so this board and what follows are filed under it. Several warps sent back to back
+        are consumed in order, one stream each."""
+        now = self.clock.frame_now()
+        pending = self._pending_scope_warps
+        while pending and now - pending[0][1] > self.PENDING_SCOPE_MAX_AGE_S:
+            del pending[0]              # the server never answered it
+        if not pending:
+            return
+        level = pending.pop(0)[0]
+        self._level_scope = level
+        self._level_scope_segment = level
+        self._npc_level = level
+        if (same_level(level, self._current_level_name) and self._tiles_level_name != level
+                and has_level(self.levels, level)):
+            self.tiles = get_ci(self.levels, level)       # a held level is entered from the cache
+            self._tiles_level_name = level
+
     def warp_names_pending_destination(self, level: str) -> bool:
         """Does a server warp packet naming `level` refer to the destination
         of the warp we are waiting on?
@@ -396,6 +433,7 @@ class WarpMixin:
         cached NPCs for that level."""
         fallback = self._warp_fallback
         target = self._awaiting_warp_confirm
+        self._drop_pending_scope(target)
         self._awaiting_warp_confirm = ""
         self._warp_fallback = None
         self._release_local_transition()

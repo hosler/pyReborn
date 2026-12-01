@@ -277,6 +277,8 @@ def handle_board_packet(client, data):
     # compressed/raw path - PLO_RAWDATA's payload is re-emitted with this
     # same packet_id once its byte count is satisfied, see protocol.py).
     tiles = parse_board_packet(data)
+    if client._pending_scope_warps:
+        client.enter_pending_scope()        # original-client flow: the destination's stream starts here
     # Store in levels dict under the level scope
     level_for_tiles = client._level_scope_name()
     if level_for_tiles:
@@ -356,6 +358,7 @@ def _own_warp_moves_targets(client, level):
             # the PLO_LEVELNAME branch purges, and release the pending state.
             client._awaiting_warp_confirm = ""
             client._warp_fallback = None
+            client._drop_pending_scope(level)
             client._current_level_name = level
             client._plain_level_change_epoch += 1
             client._reset_level_state(cache_npcs=False)
@@ -606,6 +609,8 @@ def handle_level_board(client, data):
     # getPropsForSingleLevel() records, same body as PLO_BOARDMODIFY,
     # back to back) - currently dead code server-side (TODO, never
     # triggered) but cheap to support if it ever is.
+    if client._pending_scope_warps:
+        client.enter_pending_scope()        # an empty board is the first packet for a level the client holds
     if data:
         from ..packets import PacketReader as _PacketReader
         level_name = client._level_scope_name()

@@ -88,8 +88,13 @@ class MotionTracker:
         pos = (t.target[0] + ex, t.target[1] + ey, t.target[2] + ez)
         return pos, t.target_angle
 
-    def position(self, index: int, target: Vec3, angle: float, now: float) -> Tuple[Vec3, float]:
-        """The drawn ``(position, angle)`` of ghost ``index`` whose latest received transform is ``target``."""
+    def position(self, index: int, target: Vec3, angle: float, now: float, jump: bool = False
+                 ) -> Tuple[Vec3, float]:
+        """The drawn ``(position, angle)`` of ghost ``index`` whose latest received target is ``target``.
+
+        ``jump`` (movetype list) lands on every target at once: no glide and no extrapolation. Otherwise the object
+        glides, and when the next target is late it carries on for at most ``MAX_EXTRAPOLATE_S`` and at most the
+        length of its last step, then eases back (never an unbounded run-on)."""
         if not _finite3(target) or not math.isfinite(angle) or not math.isfinite(now):
             return target, angle if math.isfinite(angle) else 0.0
         t = self._tracks.get(index)
@@ -97,6 +102,13 @@ class MotionTracker:
             if len(self._tracks) >= MAX_TRACKS:
                 return target, angle
             self._tracks[index] = _Track(target, target, (0.0, 0.0, 0.0), angle, angle, now, 0.0, now)
+            return target, angle
+        if jump:
+            if t.duration > 0 or t.velocity != (0.0, 0.0, 0.0):
+                self._tracks[index] = t = _Track(t.target, t.target, (0.0, 0.0, 0.0), t.target_angle, t.target_angle,
+                                                 now, 0.0, now)       # the movetype changed from a glide to a jump
+            if (max(abs(a - b) for a, b in zip(target, t.target)) > _SAME or abs(_angle_delta(angle, t.target_angle)) > _SAME):
+                self._tracks[index] = _Track(target, target, (0.0, 0.0, 0.0), angle, angle, now, 0.0, now)
             return target, angle
         changed = (max(abs(a - b) for a, b in zip(target, t.target)) > _SAME
                    or abs(_angle_delta(angle, t.target_angle)) > _SAME)

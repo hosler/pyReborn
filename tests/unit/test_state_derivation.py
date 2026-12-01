@@ -64,6 +64,7 @@ OLD_STATE_ALIASES = {
     '_warned_packet_errors': ('instrumentation', 'warned_packet_errors'),
     '_warp_echo': ('warp_state', 'warp_echo'),
     '_warp_fallback': ('warp_state', 'warp_fallback'),
+    '_pending_scope_warps': ('warp_state', 'pending_scope_warps'),
     'active_explosions': ('entities', 'active_explosions'),
     'all_players': ('entities', 'all_players'),
     'arrows': ('entities', 'arrows'),
@@ -324,7 +325,7 @@ OLD_PACKET_EXPORTS = [
 
 def test_derived_aliases_equal_old_hand_table():
     assert _STATE_ALIASES == OLD_STATE_ALIASES
-    assert len(_STATE_ALIASES) == 199
+    assert len(_STATE_ALIASES) == 200
 
 
 def test_every_alias_is_an_installed_property():

@@ -99,3 +99,117 @@ def test_cached_chunks_enter_the_world_with_the_block_and_never_over_a_server_ch
     s._apply_terrain_cache()
     assert s.terrain_from_cache == 1 and s.world.terrain.chunks[(0, 0)].heights == chunk(77).heights
     assert s.world.terrain.chunks[(1, 0)].heights == chunk(2).heights and not s._cached_chunks
+
+
+# -- review fixes: stable stamps, and a bound on the disk used across servers --------------------------------------
+
+import random  # noqa: E402
+
+from reborn_protocol.link3d.terrain import inflate_chunk  # noqa: E402
+
+
+def _stages(c):
+    e1 = encode_chunk(c)
+    c2 = decode_chunk(e1)
+    e2 = encode_chunk(c2) if c2 is not None else None
+    c3 = decode_chunk(e2) if e2 is not None else None
+    return e1, e2, (encode_chunk(c3) if c3 is not None else None)
+
+
+def unsettled_chunk(index, settles=True):
+    """The ``index``-th chunk (random bytes that decode) whose re-encoding is not the bytes it came from: one that
+    settles on the next round (``settles``), or one that does not settle within two rounds."""
+    found = 0
+    for seed in range(2000):
+        rnd = random.Random(seed)
+        c = decode_chunk(bytes(rnd.randrange(256) for _ in range(1 + 2 + 256 + 1 + 3000)))
+        if c is None:
+            continue
+        e1, e2, e3 = _stages(c)
+        if e2 is None or e1 == e2:
+            continue
+        if (e3 == e2) == settles:
+            if found == index:
+                return c
+            found += 1
+    pytest.skip("no such chunk found")
+
+
+def test_the_stamp_reported_after_a_reload_is_the_one_computed_at_store_time(tmp_path):
+    """The stamp at load was crc(re-encoding of the decoded file), at store crc(canonical of the chunk as received);
+    for a chunk that is not stable under decode-and-encode they differed, so the server resent it every session."""
+    cache = TerrainCache(tmp_path)
+    stored = 0
+    for seed in range(8):
+        c = unsettled_chunk(seed)
+        if cache.store(seed, 0, c):
+            stored += 1
+            at_store = cache.stamps[(seed, 0)]
+            fresh = TerrainCache(tmp_path)
+            fresh.load()
+            assert fresh.stamps[(seed, 0)] == at_store, "stamp changed across a reload"
+            assert fresh.discarded == 0
+    assert stored == 8
+
+
+def test_a_chunk_that_never_settles_is_not_cached_and_so_never_reports_a_wrong_stamp(tmp_path):
+    cache = TerrainCache(tmp_path)
+    assert not cache.store(0, 0, unsettled_chunk(0, settles=False))
+    assert os.listdir(tmp_path) == [] and cache.request_stamps() == [0] * 256
+
+
+def test_a_file_that_does_not_re_encode_to_its_own_bytes_is_discarded_at_load(tmp_path):
+    c = unsettled_chunk(3, settles=True)
+    (tmp_path / "heights0-0.dat").write_bytes(zlib.compress(encode_chunk(c)))        # written by an older version
+    cache = TerrainCache(tmp_path)
+    assert cache.load() == {} and cache.discarded == 1 and not (tmp_path / "heights0-0.dat").exists()
+
+
+def test_stored_files_re_encode_to_exactly_their_bytes(tmp_path):
+    cache = TerrainCache(tmp_path)
+    for seed in range(5):
+        cache.store(seed, 1, unsettled_chunk(seed))
+    for name in os.listdir(tmp_path):
+        plain = inflate_chunk((tmp_path / name).read_bytes())
+        assert encode_chunk(decode_chunk(plain)) == plain
+
+
+def _server_dir(root, name, files, age):
+    d = root / name / "levels3d" / "heights"
+    d.mkdir(parents=True)
+    for i in range(files):
+        f = d / ("heights%d-0.dat" % i)
+        f.write_bytes(b"x" * 1000)
+        os.utime(f, (age, age))
+    (root / name / "other.bin").write_bytes(b"keep me")                  # not ours: never touched
+    return d
+
+
+def test_the_total_disk_use_across_servers_is_capped_oldest_server_first(tmp_path, monkeypatch):
+    from pyreborn3d import terrain_cache as tcache
+    monkeypatch.setattr(tcache, "TOTAL_CAP_BYTES", 5500)
+    servers = tmp_path / "servers"
+    oldest = _server_dir(servers, "a_1", 3, 1_000_000)
+    middle = _server_dir(servers, "b_2", 3, 2_000_000)
+    newest = _server_dir(servers, "c_3", 3, 3_000_000)
+    mine = _server_dir(servers, "me_4", 2, 4_000_000)
+    cache = TerrainCache(mine)
+    cache.load()
+    left = [d for d in (oldest, middle, newest, mine) if d.exists() and any(d.iterdir())]
+    # (mine's two fake files are not valid chunks: the load that follows the eviction discards them)
+    assert oldest not in left and middle not in left and newest in left     # 11000 -> 8000 -> 5000 <= 5500
+    assert mine.exists()
+    assert (servers / "a_1" / "other.bin").read_bytes() == b"keep me"
+    assert cache.evicted_servers == 2
+
+
+def test_the_cap_never_evicts_the_server_in_use(tmp_path, monkeypatch):
+    from pyreborn3d import terrain_cache as tcache
+    monkeypatch.setattr(tcache, "TOTAL_CAP_BYTES", 10)
+    servers = tmp_path / "servers"
+    mine = _server_dir(servers, "me_4", 3, 1)                            # the oldest, and the one in use
+    _server_dir(servers, "other_5", 3, 9_000_000)
+    cache = TerrainCache(mine)
+    cache.load()
+    assert cache.evicted_servers == 1 and not (servers / "other_5" / "levels3d" / "heights").exists()
+    assert mine.exists()                                                 # its own files were judged by the load alone
