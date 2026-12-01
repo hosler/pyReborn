@@ -479,3 +479,32 @@ def test_a_frame_without_frame_time_still_continues_a_preempted_event():
         continued += out.continued
         assert time.monotonic() < deadline
     assert continued > 0 and rt.continuations == continued and vm.this.get("n") == 3000
+
+
+def test_a_slice_reads_its_clock_rarely_so_the_vm_fast_paths_stay_on():
+    """A deadline gives a budget a credit of at most its instructions until the next clock read;
+    with the default 64 the fused switch and pure-prefix steps and the credit counter keep
+    falling back to one instruction at a time."""
+    from pyreborn3d.scripts import runtime3d
+    sched = runtime3d.PassScheduler(lambda: 0.0)
+    with sched.slice("k") as child:
+        assert child.CHECK_EVERY == runtime3d.CHECK_EVERY_OPS >= 256
+        assert child.charge()                      # takes credit: far more than 64 instructions
+        assert child._credit > 64
+
+
+def test_saved_script_time_is_borrowed_by_a_later_frame_up_to_the_bank_and_no_further():
+    from pyreborn3d import scripts  # noqa: F401  (package import only)
+    from pyreborn3d.scripts import runtime3d
+    sched = runtime3d.PassScheduler(lambda: 0.0)
+    base = sched.pass_seconds
+    assert sched.seconds_left() == base
+    sched.begin_step()                                   # a frame that ran nothing saves its whole budget
+    assert sched.bank == sched.bank_seconds == runtime3d.BANK_MAX_SECONDS
+    assert sched.seconds_left() == base + runtime3d.BANK_MAX_SECONDS
+    sched._spent = base + runtime3d.BANK_MAX_SECONDS     # a frame that borrowed all of it
+    sched.begin_step()
+    assert sched.bank == 0.0 and sched.seconds_left() == base      # an over-budget run never leaves a debt
+    sched._spent = base * 3
+    sched.begin_step()
+    assert sched.bank == 0.0

@@ -50,7 +50,6 @@ from .session import Session3D
 
 MOUSE_SENSITIVITY = 0.0025  # radians per pixel
 TITLE = "pyreborn3d"
-FRAME_SLEEP_OFFSCREEN = 0.016
 HUD_REFRESH_S = 0.25
 FRAME_TARGET_S = 1.0 / 60.0
 AUTO_VIEW_REFRESH_S = 0.5
@@ -493,6 +492,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
             guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
                       [] if args.no_hud else hud_lines(session, camera, 0.0, frame, renderer=renderer), scene_view(frame))
+            session.report_field_of_view(camera.horizontal_fov)         # what was just drawn with
             drawn += 1
             if args.screenshot_every > 0 and args.screenshot_dir and drawn % args.screenshot_every == 0:
                 shots += 1
@@ -504,7 +504,8 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
                     print("  %s; overrides drawn %d, pose scales ignored %d; %s" % (
                         script_summary(session), renderer.overrides_applied, renderer.pose_scales_ignored,
                         renderer.shader_status), flush=True)
-            time.sleep(FRAME_SLEEP_OFFSCREEN)
+            spare = FRAME_TARGET_S - (time.monotonic() - now)      # paced like the window loop: 60 frames a second
+            time.sleep(max(spare, 0.001))
         if args.demo:
             print("demo %s done: %d frames, chat sent %r, own %s" % (args.demo, drawn, play.chat_sent,
                                                                     session.world.own_position), flush=True)
@@ -877,6 +878,7 @@ def run_window(args: argparse.Namespace, session: Session3D) -> int:
                     hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0], renderer)), now
                 guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen,
                           hud if inp.hud_visible else [], scene_view(frame))
+                session.report_field_of_view(camera.horizontal_fov)     # what was just drawn with
             glfw.swap_buffers(window)
             spare = FRAME_TARGET_S - (time.monotonic() - now)
             if spare > 0:

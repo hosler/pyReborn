@@ -313,3 +313,39 @@ def test_a_level_name_for_another_map_leaves_the_scope_through_the_handlers():
     client._handle_packet(PacketID.PLO_LEVELNAME, b"elsewhere.gmap")
     assert client._level_scope == SEGMENT
     assert client._level_scope_name() == SEGMENT
+
+
+def _board(tile):
+    """A board packet (4096 tiles, two bytes each) holding one tile id everywhere."""
+    return (bytes((tile & 0x7F, tile >> 7))) * 4096
+
+
+def _revisit(version, named):
+    """first.nw, then second.nw, then first.nw again with an EMPTY PLO_LEVELBOARD: the server holds
+    that this client already has the board (the level's mod time matched) and sends none."""
+    client = Client("localhost", 14900, version=version)
+    client._handle_packet(PacketID.PLO_LEVELNAME, b"first.nw")
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(5))
+    client.player.level = "first.nw"
+    for level, board in (("second.nw", _board(9)), ("first.nw", None)):
+        client._handle_packet(PacketID.PLO_PLAYERWARP, _g(20, 20) + level.encode())
+        if named:
+            client._handle_packet(PacketID.PLO_LEVELNAME, level.encode())
+        if board is None:
+            client._handle_packet(PacketID.PLO_LEVELBOARD, b"")
+        else:
+            client._handle_packet(PacketID.PLO_BOARDPACKET, board)
+    return client
+
+
+def test_an_empty_board_for_a_level_already_held_keeps_the_cached_board_active():
+    """The reference enters a level by name from its level cache and applies an empty board as no
+    change (TPlayer::enterServerLevel resolves getLevel(levelname) at TPlayer.cpp:929-932 and applies
+    the board data to it at :957; scriptfun_client_setlevelboard, TClient.cpp:3811-3831, passes the
+    empty packet through). The active board of the re-entered level is therefore the cached one."""
+    for version, named in (("6.037", True), ("2.22", True), ("1.411", False)):
+        client = _revisit(version, named)
+        assert client._current_level_name == "first.nw", version
+        assert client._tiles_level_name == "first.nw", version
+        assert set(client.tiles) == {5}, version                 # first.nw's board, not second.nw's
+        assert set(client.levels["second.nw"]) == {9}, version

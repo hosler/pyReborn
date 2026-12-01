@@ -23,6 +23,7 @@ once per frame, and :meth:`close` detaches it.
 """
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from itertools import islice
@@ -33,7 +34,7 @@ from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Di
 from reborn_protocol.link3d.link_events import TerrainChunkReceived
 from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
 
-from .sanitize import MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
+from .sanitize import FOV_MAX_DEGREES, MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
 from .chat import compose_line
 from .terrain_cache import TerrainCache
 from .transport import UdpTransport
@@ -121,6 +122,7 @@ class Session3D:
         self.state_lines = 0                   # ... of them "g3dplayer" state lines
         self.control_sends = 0                 # script poses sent as the control object's transform
         self.flag_aliases = 0
+        self._reported_fov: Optional[int] = None    # the field of view last given to the link
         self._flag_removers: List[Callable[[], None]] = []
         self._shape_version = -1
 
@@ -350,13 +352,13 @@ class Session3D:
         for wire_name, wire_value in script_flags(name, value):
             if wire_name != name:
                 self.flag_aliases += 1
-            rt.gs1.recv_flag(wire_name, wire_value)
+            rt.receive_flag(wire_name, wire_value)
 
     def _on_flag_del(self, name: Any) -> None:
         rt = self.scripts
         if rt is not None:
             for wire_name, _v in script_flags(name, ""):
-                rt.gs1.recv_flag_del(wire_name)
+                rt.receive_flag_del(wire_name)
 
     def _feed_scripts(self, ev: Any) -> None:
         try:
@@ -436,6 +438,20 @@ class Session3D:
             elif g is not None and g.class_name == "Camera":
                 link.set_camera_transform(position, (0.0, 0.0, 1.0), float(yaw))
         self.world.set_own_transform(position, (0.0, 0.0, 1.0), float(yaw))
+
+    def report_field_of_view(self, degrees: float) -> bool:
+        """Tell the server the (horizontal) field of view the client renders with, once per change.
+        True when a new value went to the link; the link keeps sending it until it is acknowledged."""
+        link = self.link
+        if link is None or not isinstance(degrees, (int, float)) or isinstance(degrees, bool):
+            return False
+        if not math.isfinite(degrees):
+            return False
+        value = max(1, min(FOV_MAX_DEGREES, round(degrees)))
+        if value == self._reported_fov or not link.set_field_of_view(value):
+            return False
+        self._reported_fov = value
+        return True
 
     def say(self, text: object) -> str:
         """Send a typed chat line: sanitised and capped, in the own object's update (UDP) and, when a TCP

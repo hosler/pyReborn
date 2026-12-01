@@ -411,3 +411,23 @@ def test_a_016_timer_moves_an_object_every_frame_at_60_fps():
     assert vm.this.get("fired") >= 58
     # the script's own clock moves with real time: one frame between two timeouts
     assert sorted(g for g in gaps if g)[len(gaps) // 2] == pytest.approx(1 / 60, abs=1e-6)
+
+
+def test_an_event_that_outgrows_its_slice_finishes_in_the_same_pass_while_the_frame_has_room():
+    """A timer's event that is suspended at the end of its slice goes on within the pass, not a frame
+    later (the hosted player script writes the avatar's pose at the end of its long step)."""
+    rt, t = make_runtime()
+    rt.scheduler.slice_ops = 4_000
+    vm = load(rt, "-Long", """
+      function onCreated() { this.done = 0; setTimer(0.016); }
+      function onTimeout() {
+        temp.i = 0;
+        while (temp.i < 3000) temp.i++;
+        this.done = this.done + 1;
+      }
+    """)
+    t[0] += 1 / 60
+    rt.step(t[0], 1 / 60)                             # the first pass: the timer fires, the event spans slices
+    assert rt.scheduler.stats.preempted >= 2
+    assert vm.this.get("done") == 1
+    assert not rt._pending_work()

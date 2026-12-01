@@ -509,3 +509,23 @@ def test_renderer_draws_vertex_only_and_pixel_only_objects():
     assert r.server_draws == 1, r.shader_status
     part.release()
     r.release()
+
+
+def test_the_rendered_field_of_view_goes_to_the_link_once_per_change():
+    from types import SimpleNamespace
+
+    from pyreborn3d import Session3D
+
+    given = []
+    session = Session3D("127.0.0.1", 1, udp_only=True)
+    assert session.report_field_of_view(90.0) is False          # no link yet
+    session.link = SimpleNamespace(set_field_of_view=lambda v: given.append(v) or True)
+    assert session.report_field_of_view(90.0) and given == [90]
+    assert not session.report_field_of_view(90.2) and given == [90]      # the same whole degree: nothing new
+    assert session.report_field_of_view(60.0) and given == [90, 60]
+    assert session.report_field_of_view(1e9) and given[-1] == 179        # clamped here as well
+    for bad in (float("nan"), float("inf"), None, True, "60"):
+        assert not session.report_field_of_view(bad)
+    session.link = SimpleNamespace(set_field_of_view=lambda v: False)    # a link that refuses: retried next frame
+    session._reported_fov = None
+    assert not session.report_field_of_view(70.0) and session._reported_fov is None

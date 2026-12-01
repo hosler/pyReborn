@@ -23,6 +23,11 @@ Integration surface (the frame loop's only contact with this package)
 * ``uplink``: the :class:`~.host3d.UplinkLine` records scripts produced this step (``sendtext``
   etc.). With a TCP session up they were already sent over TCP (``delivered``); without one (a
   UDP-only session) nothing sent them and the frame loop may drop them.
+* Text channel: ``addweapon``/``weaponscript`` load weapons; ``set``/``unset`` and the ``s`` lines of
+  ``events`` change server flags (the scopes the TCP flag packets feed, :meth:`ScriptRuntime3D.receive_flag`);
+  a ``t`` line runs ``onActionClientSide`` on the weapon it names (a loaded one, at most
+  :data:`TEXT_TRIGGERS_PER_SECOND` a second). A flag or trigger that arrives over both the TCP session
+  and the text channel within :data:`DUPLICATE_WINDOW_S` is delivered once (:class:`RecentCopies`).
 * ``drives_control``: scripts are driving the control object (a ``free`` camera pose was committed
   for a Camera control object, or a script wrote the control object's position/rotation): the
   built-in controller should stand down and send the scripts' pose instead.
@@ -74,6 +79,13 @@ throttled (it waits ``2**strikes`` regular passes) and counted; after :data:`SUS
 strikes it is suspended (its timers, coroutines and events dropped) with one log line. An event
 that ran within one slice takes one strike back.
 ``scheduler.stats`` counts it all; ``last_pass_ms``/``max_pass_ms`` time the passes.
+
+The budget is :data:`PASS_SECONDS` a frame on average: a frame that used less saves the rest (up to
+:data:`BANK_MAX_SECONDS`) and a later frame may spend it, so a long step every few frames is not cut
+in the frame it starts. An event a pass's timers suspended at the end of its slice goes on within the
+same pass while the frame has room (:data:`MAX_CONTINUATIONS_PER_PASS`); left for the next frame, the
+hosted player script's pose write came a frame late every third frame and the avatar moved in two
+frames of three.
 """
 from __future__ import annotations
 
@@ -86,9 +98,11 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Set, Tuple
 
 from reborn_protocol.gs2 import ExecutionBudget, Preempted, active_budget
+from reborn_protocol.link3d import textproto
 
 from pyreborn.clock import Clock
 from pyreborn.gs1_client import ClientGS1
+from pyreborn.gs2_client.helpers import _csv_flatten
 from pyreborn.gs2_client.runtime import ClientGS2
 
 from .. import sanitize
@@ -114,6 +128,12 @@ MAX_WEAPON_REQUESTS = 128
 #: The shared budget of one script pass (and of the events between two steps).
 PASS_OPS = 500_000
 PASS_SECONDS = 0.006
+#: Script time a frame may borrow from earlier frames that used less than PASS_SECONDS: the per-frame
+#: budget is PASS_SECONDS on average, and a frame that needs more (the hosted player script's ground
+#: sampling, every third frame) takes up to this much beyond it out of the saved time. Without it such
+#: a frame is cut, its event goes on in the next frame, and the avatar moves in fewer frames than
+#: there are.
+BANK_MAX_SECONDS = 0.006
 #: One event's (or one coroutine resume's) slice of it.
 SLICE_OPS = 200_000
 SLICE_SECONDS = 0.002
@@ -121,6 +141,9 @@ SLICE_SECONDS = 0.002
 #: slice before it is ended.
 GRACE_OPS = 50_000
 GRACE_SECONDS = 0.002
+#: Instructions between two clock reads of a slice (see PassScheduler.slice). About 0.2-0.4 ms of
+#: script time, so a slice ends at most that much past its deadline.
+CHECK_EVERY_OPS = 512
 #: Used-up slices, or instructions, of one event that count as a strike (an event that long is
 #: looping; the hosted server's longest event is ~28k instructions, ~16 slices here).
 LONG_EVENT_SLICES = 40
@@ -128,8 +151,24 @@ LONG_EVENT_OPS = 100_000
 #: Strikes after which a weapon is suspended; the longest throttle, in passes.
 SUSPEND_STRIKES = 6
 THROTTLE_MAX_PASSES = 32
+#: Times a pass goes back to events its own timers suspended, while the frame has room.
+MAX_CONTINUATIONS_PER_PASS = 16
 #: Events waiting for a later pass, at most.
 DEFERRED_MAX = 256
+
+#: Server flags and trigger lines from the text channel (``set``/``unset``/``events``).
+#: A flag name or value over these is refused, not cut; distinct flag names this channel may hold
+#: at once; lines read from one message; triggers a second (token bucket, burst = the rate).
+TEXT_FLAG_NAME_MAX = sanitize.NAME_MAX
+TEXT_FLAG_VALUE_MAX = 512
+TEXT_FLAGS_MAX = 256
+TEXT_LINES_PER_MESSAGE = 64
+TEXT_TRIGGERS_PER_SECOND = 20.0
+#: The same flag or trigger arriving over both the TCP session and the text channel within this long
+#: is one event (see :class:`RecentCopies`).
+DUPLICATE_WINDOW_S = 0.5
+RECENT_COPIES_MAX = 64
+VIA_TCP, VIA_TEXT = "tcp", "text"
 
 
 @dataclass
@@ -150,12 +189,14 @@ class PassScheduler:
 
     def __init__(self, clock: Callable[[], float], *, pass_ops: int = PASS_OPS,
                  pass_seconds: float = PASS_SECONDS, slice_ops: int = SLICE_OPS,
-                 slice_seconds: float = SLICE_SECONDS) -> None:
+                 slice_seconds: float = SLICE_SECONDS, bank_seconds: float = BANK_MAX_SECONDS) -> None:
         self.clock = clock
         self.pass_ops = pass_ops
         self.pass_seconds = pass_seconds
         self.slice_ops = slice_ops
         self.slice_seconds = slice_seconds
+        self.bank_seconds = bank_seconds
+        self.bank = 0.0                         # saved script time, at most bank_seconds
         self.stats = SchedulerStats()
         self.pass_no = 0
         self._frame: Optional[ExecutionBudget] = None
@@ -182,8 +223,13 @@ class PassScheduler:
     def begin_step(self) -> None:
         """A new frame: everything scripts do until the next step (network events, then the
         pass) shares one fresh budget."""
+        self.bank = max(0.0, min(self.bank_seconds, self.bank + self.pass_seconds - self._spent))
         self._frame = None
         self._spent = 0.0
+
+    def seconds_left(self) -> float:
+        """Script time left of this frame: its budget plus the saved time, less what ran."""
+        return self.pass_seconds + self.bank - self._spent
 
     def current(self) -> ExecutionBudget:
         if self._frame is None:
@@ -201,7 +247,7 @@ class PassScheduler:
         script time (slices preempt, so a short last slice loses nothing)."""
         if budget.expired() or budget.ops_left < self.slice_ops:
             return False
-        return self.pass_seconds - self._spent >= self.slice_seconds / 4.0
+        return self.seconds_left() >= self.slice_seconds / 4.0
 
     # -- admission -------------------------------------------------------------------------------
     def throttled(self, key: Any) -> bool:
@@ -210,9 +256,16 @@ class PassScheduler:
     @contextmanager
     def slice(self, key: Any) -> Iterator[ExecutionBudget]:
         """Run one event or resume of ``key`` on a slice of the current budget."""
-        seconds = max(0.0, min(self.slice_seconds, self.pass_seconds - self._spent))
+        seconds = max(0.0, min(self.slice_seconds, self.seconds_left()))
         child = ExecutionBudget(self.slice_ops, seconds, self.clock, parent=self.current(),
                                 preempt=True, grace_ops=GRACE_OPS, grace_seconds=GRACE_SECONDS)
+        # A budget with a deadline hands out as many uncounted instructions as it has until its
+        # next clock read (ExecutionBudget.quota), 64 by default: the VM's fused switch and
+        # pure-prefix steps then fall back to one instruction at a time and every 64th
+        # instruction re-bills the chain. Reading the clock every CHECK_EVERY_OPS keeps those
+        # fast paths on (about twice the speed on the hosted player script).
+        child.CHECK_EVERY = CHECK_EVERY_OPS
+        child._until_check = CHECK_EVERY_OPS
         self.stats.slices += 1
         started = self.clock()
         try:
@@ -280,6 +333,43 @@ class PassScheduler:
         self.deferred.append((key, event, args))
 
 
+class RecentCopies:
+    """Drops the second copy of one event that arrived over the other path.
+
+    A server may send a flag or a trigger on both the TCP session and the text channel. The first
+    arrival is delivered and remembered with its path and time; an identical one from the OTHER
+    path within ``window`` seconds is the second copy and is dropped (and the memory cleared, so
+    two events in quick succession pair up one for one). An identical event from the SAME path is
+    always delivered: a server that sends one twice means it. A genuine pair of identical events
+    sent on different paths within the window is merged; that is the price of the rule. At most
+    ``cap`` entries are kept."""
+
+    def __init__(self, clock: Callable[[], float], window: float = DUPLICATE_WINDOW_S,
+                 cap: int = RECENT_COPIES_MAX) -> None:
+        self.clock = clock
+        self.window = window
+        self.cap = cap
+        self._seen: Dict[tuple, Tuple[str, float]] = {}
+        self.dropped = 0
+
+    def duplicate(self, key: tuple, via: str) -> bool:
+        now = self.clock()
+        seen = self._seen
+        entry = seen.get(key)
+        if entry is not None and entry[0] != via and now - entry[1] <= self.window:
+            del seen[key]
+            self.dropped += 1
+            return True
+        seen.pop(key, None)
+        seen[key] = (via, now)
+        if len(seen) > self.cap:
+            for old in [k for k, (_v, at) in seen.items() if now - at > self.window]:
+                del seen[old]
+            while len(seen) > self.cap:
+                del seen[next(iter(seen))]
+        return False
+
+
 @dataclass
 class StepOutput:
     camera: Optional[CameraPose]
@@ -312,6 +402,24 @@ class ClientGS2For3D(ClientGS2):
         #: The script-local file scope (``3d:<host>:<port>``), whatever the TCP side is.
         self.store_scope = store_scope
         self.weapon_requests_capped = 0
+        #: Set by the runtime: drops a TCP trigger the text channel already delivered, and the
+        #: other way round.
+        self.recent: Optional[RecentCopies] = None
+
+    # -- triggers: one copy of a trigger that came over both paths --------------------------------
+    def handle_triggeraction(self, action_csv: str):
+        """The TCP entry (``PLO_TRIGGERACTION``)."""
+        if self.recent is not None and self.recent.duplicate(("trigger", action_csv), VIA_TCP):
+            return None
+        return super().handle_triggeraction(action_csv)
+
+    def handle_text_trigger(self, action_csv: str) -> bool:
+        """A trigger line of the text channel, in the TCP action's CSV form; False when it is the
+        second copy of one the TCP session delivered."""
+        if self.recent is not None and self.recent.duplicate(("trigger", action_csv), VIA_TEXT):
+            return False
+        super().handle_triggeraction(action_csv)
+        return True
 
     # -- the pass budget -------------------------------------------------------------------------
     def _run_handler(self, vm, event: str, *args) -> bool:
@@ -505,6 +613,8 @@ class ScriptRuntime3D:
         self.gs1 = ClientGS1(client)
         self.gs2 = ClientGS2For3D(client, self.gs1, store_scope=scope)
         self.gs2.scheduler = self.scheduler
+        self.recent = RecentCopies(monotonic)
+        self.gs2.recent = self.recent
         self.scheduler.on_suspend = self.gs2.suspend_scripts
         self._watched_world: Any = None
         self._world_remover: Optional[Callable[[], None]] = None
@@ -527,6 +637,16 @@ class ScriptRuntime3D:
         self.passes = 0
         self.continuations = 0
         self.text_weapons = 0
+        # Server flags and triggers from the text channel (see on_text_message).
+        self._text_flags: Set[str] = set()
+        self._trigger_tokens = TEXT_TRIGGERS_PER_SECOND
+        self._trigger_refill_at = monotonic()
+        self.text_flags_set = 0
+        self.text_flags_unset = 0
+        self.text_flags_refused = 0
+        self.text_triggers = 0
+        self.text_triggers_refused = 0      # rate-limited, no such weapon loaded, or not a weapon trigger
+        self.text_lines_refused = 0         # lines the codec refused, and lines past the per-message cap
 
     @property
     def clock(self) -> Clock:
@@ -551,9 +671,14 @@ class ScriptRuntime3D:
         """A text-channel message (``TextChannelMessage`` or ``TextMessage``), untrimmed.
 
         ``addweapon`` notes the name; ``weaponscript`` loads the bytecode through the same entry
-        TCP weapons use, deduplicated by name and content. Other kinds are not handled here."""
+        TCP weapons use, deduplicated by name and content; ``set``/``unset`` change one server
+        flag and ``events`` carries flag lines (``s``) and trigger lines (``t``), see
+        :meth:`receive_flag` and :meth:`_text_trigger`. Other kinds are not handled here."""
         message = getattr(msg, "message", msg)
         kind = sanitize.clean_text(getattr(message, "s2", ""), sanitize.NAME_MAX).lower()
+        if kind in (textproto.S2_SET, textproto.S2_UNSET, textproto.S2_EVENTS):
+            self._on_text_events(msg, kind)
+            return
         name = sanitize.clean_text(getattr(message, "s3", ""), WEAPON_NAME_MAX).strip()
         if not name or kind not in ("addweapon", "weaponscript"):
             return
@@ -568,6 +693,81 @@ class ScriptRuntime3D:
         self.gs2._on_bytecode("weapon", name, bytes(data))
         if len(self.gs2.vms["weapon"]) > before:
             self.text_weapons += 1
+
+    # -- server flags and triggers ----------------------------------------------------------------
+    def receive_flag(self, name: str, value: str, via: str = VIA_TCP) -> bool:
+        """One server flag, into the scope the TCP flag packets feed (``ClientGS1.recv_flag``: the
+        ``client.``/``clientr.`` prefix to the account scope, anything else to the server scope).
+        False when it was the second copy of one that came over the other path."""
+        if self.recent.duplicate(("flag", name, value), via):
+            return False
+        self.gs1.recv_flag(name, value)
+        return True
+
+    def receive_flag_del(self, name: str) -> None:
+        self.gs1.recv_flag_del(name)
+
+    def _on_text_events(self, msg: Any, kind: str) -> None:
+        parsed = textproto.parse_server_message(msg)
+        if isinstance(parsed, textproto.Refusal):
+            self.text_lines_refused += 1
+            return
+        if isinstance(parsed, textproto.FlagSetMsg):
+            self._text_flag(parsed.name, parsed.value or "")
+        elif isinstance(parsed, textproto.FlagUnsetMsg):
+            self._text_unflag(parsed.name)
+        elif isinstance(parsed, textproto.EventsMsg):
+            self.text_lines_refused += sum(parsed.parsed.refused.values())
+            lines = parsed.parsed.lines
+            self.text_lines_refused += max(0, len(lines) - TEXT_LINES_PER_MESSAGE)
+            for line in lines[:TEXT_LINES_PER_MESSAGE]:
+                if isinstance(line, textproto.ServerFlagLine):
+                    self._text_flag(line.name, line.value or "")
+                elif isinstance(line, textproto.ServerTriggerLine):
+                    self._text_trigger(line)
+
+    def _text_flag(self, name: str, value: str) -> None:
+        if (len(name) > TEXT_FLAG_NAME_MAX or len(value) > TEXT_FLAG_VALUE_MAX
+                or (name not in self._text_flags and len(self._text_flags) >= TEXT_FLAGS_MAX)):
+            self.text_flags_refused += 1
+            return
+        self._text_flags.add(name)
+        if self.receive_flag(name, value, VIA_TEXT):
+            self.text_flags_set += 1
+
+    def _text_unflag(self, name: str) -> None:
+        if len(name) > TEXT_FLAG_NAME_MAX:
+            self.text_flags_refused += 1
+            return
+        self._text_flags.discard(name)
+        self.receive_flag_del(name)
+        self.text_flags_unset += 1
+
+    def _take_trigger_token(self) -> bool:
+        now = self._monotonic()
+        self._trigger_tokens = min(TEXT_TRIGGERS_PER_SECOND, self._trigger_tokens
+                                   + max(0.0, now - self._trigger_refill_at) * TEXT_TRIGGERS_PER_SECOND)
+        self._trigger_refill_at = now
+        if self._trigger_tokens < 1.0:
+            return False
+        self._trigger_tokens -= 1.0
+        return True
+
+    def _text_trigger(self, line: Any) -> None:
+        """``t <weapon>,weapon,<action>,<params>``: the weapon's clientside action event, the entry a
+        TCP ``clientside`` trigger action takes (``ClientGS2.handle_triggeraction``: ``clientside,
+        <weapon>,<params...>`` runs ``onActionClientSide(params...)`` on that weapon only). Here the
+        action is the first parameter and the parameters follow, split at commas. Other kinds
+        (gui, npc, rc, torque) have no weapon to address; a weapon that is not loaded is not
+        addressed; the rate is :data:`TEXT_TRIGGERS_PER_SECOND`."""
+        if line.kind != "weapon" or line.target.lower() not in self.gs2.vms["weapon"] \
+                or len(line.params) > TEXT_FLAG_VALUE_MAX or not self._take_trigger_token():
+            self.text_triggers_refused += 1
+            return
+        fields = [line.action] + (line.params.split(",") if line.params else [])
+        csv = ",".join(["clientside"] + _csv_flatten([line.target] + fields))
+        if self.gs2.handle_text_trigger(csv):
+            self.text_triggers += 1
 
     # -- the frame ----------------------------------------------------------------------------
     def step(self, now: float, dt: float, snapshot: Optional[InputSnapshot] = None) -> StepOutput:
@@ -614,6 +814,15 @@ class ScriptRuntime3D:
             gs2.run_deferred()                      # the ones that waited run first
             gs2.process_coroutines(script_dt)
             gs2.process_timeouts(script_dt)
+            # An event started by a timer above that used up its slice is suspended until the
+            # next coroutine run. While the frame has room, go on now instead of leaving it for
+            # the next frame: the hosted player script's long step (it writes the avatar's pose
+            # at its end) otherwise lands one frame late, every third frame.
+            for _ in range(MAX_CONTINUATIONS_PER_PASS):
+                if not self._pending_work() or not sched.has_room():
+                    break
+                gs2.run_deferred()
+                gs2.process_coroutines(0.0)
             gs1.advance_input_frame()
         finally:
             sched.end_pass()

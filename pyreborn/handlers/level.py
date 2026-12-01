@@ -370,6 +370,16 @@ def _own_warp_moves_targets(client, level):
         client._level_scope = level
         client._level_scope_segment = level
         client._npc_level = level
+        # The level is entered by name from the cache the way the reference does
+        # (TPlayer::enterServerLevel, TPlayer.cpp:929-932): a level this session
+        # already holds gets no board again (the server sends an empty
+        # PLO_LEVELBOARD, applied as no change, TClient.cpp:3811-3831), and this
+        # flow has no PLO_LEVELNAME to re-point the active board for it. A board
+        # that does follow replaces it.
+        if (not is_map_name(level) and client._tiles_level_name != level
+                and has_level(client.levels, level)):
+            client.tiles = get_ci(client.levels, level)
+            client._tiles_level_name = level
     elif not same_level(client._level_scope, level):
         client._npc_level = level
 

@@ -130,3 +130,33 @@ def test_a_second_requested_warp_confirms_after_the_first_cleared_pending():
     client._handle_packet(PacketID.PLO_WARPFAILED, b"d.nw")
     assert client._awaiting_warp_confirm == ""
     assert client._current_level_name == "c.nw"
+
+
+def _board(tile):
+    return bytes((tile & 0x7F, tile >> 7)) * 4096
+
+
+def test_a_requested_warp_without_a_warp_packet_files_the_board_under_its_destination():
+    """The server sends a requested warp's stream with no PLAYERWARP and, on this flow, no PLO_LEVELNAME: the
+    board belongs to the destination the client sent (TClient.cpp:1321, TPlayer.cpp:929), and an empty
+    PLO_LEVELBOARD for a level already held leaves the cached board active (TClient.cpp:3811-3831)."""
+    client = _client()
+    client.levels["a.nw"] = client.tiles = [5] * 4096
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    client._handle_packet(PacketID.PLO_BOARDPACKET, _board(9))
+    assert set(client.levels["a.nw"]) == {5}                    # the level we left keeps its own board
+    assert set(client.levels["b.nw"]) == {9} and set(client.tiles) == {9}
+    assert client._tiles_level_name == "b.nw"
+    assert client.warp_to_level("a.nw", 12.0, 14.0)
+    client._handle_packet(PacketID.PLO_LEVELBOARD, b"")          # nothing to send: the client holds it
+    assert client._level_scope == "a.nw"
+    assert client._tiles_level_name == "a.nw" and set(client.tiles) == {5}
+    assert set(client.levels["b.nw"]) == {9}
+
+
+def test_a_rejected_requested_warp_puts_the_scope_back_on_the_original_flow():
+    client = _client()
+    assert client.warp_to_level("b.nw", 12.0, 14.0)
+    assert client._level_scope == "b.nw"
+    client._handle_packet(PacketID.PLO_WARPFAILED, b"b.nw")
+    assert client._level_scope == "a.nw" and client._npc_level == "a.nw"

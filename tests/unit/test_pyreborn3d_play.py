@@ -786,6 +786,19 @@ def test_demo_stats_count_distinct_positions_and_script_time():
     assert "3 frames over 2.0 s" in text and "median 4.00 max 10.00" in text and "placed 2 (1.0/s)" in text
 
 
+def test_demo_stats_walking_rate_leaves_out_standstill():
+    st = demo.DemoStats()
+    t = 100.0
+    for i in range(60):                                    # one second of standstill, then three of walking
+        st.frame(t + i / 60.0, 0.001, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    for i in range(180):
+        pos = (0.0, 0.02 * i, 0.0)
+        st.frame(t + 1.0 + i / 60.0, 0.002, pos, pos)
+    seconds, rate = st.walking()
+    assert seconds == 3 and rate == pytest.approx(60.0, abs=1.0)
+    assert "walking 3 s at 6" in st.summary() and "fps)" in st.summary()
+
+
 def test_gui_click_demo_stands_still_and_clicks_once():
     d = demo.DemoScript("gui-click", 10.0)
     inp = InputState()

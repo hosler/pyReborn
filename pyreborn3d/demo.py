@@ -14,8 +14,9 @@ window through the same input path the window client's mouse uses (:meth:`Window
 """
 from __future__ import annotations
 
+import math
 import statistics
-from typing import FrozenSet, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from .controls import VK_RIGHT, VK_UP, InputState
 
@@ -27,6 +28,8 @@ SCRIPT_WALK_TURN = 0.75
 #: gui-click: the share of the demo at which the first button of the first script window is clicked.
 GUI_CLICK_AT = 0.55
 DEFAULT_SECONDS = 8.0
+#: A whole second of a demo counts as walking when the own object moved at least this far (world units).
+WALKING_MIN_MOVE = 0.25
 WALK_TURN = 0.35            # of the turn-key rate: a wide circle
 ORBIT_TURN = 0.8
 CHAT_LINES = ("hello from the chat demo", "can you see this line?")
@@ -119,6 +122,10 @@ class DemoStats:
         self._drawn: set = set()
         self.first_t: Optional[float] = None
         self.last_t: float = 0.0
+        #: Per whole second of the run: the distinct placed positions seen in it, and its first and
+        #: last one (a second the object did not move in is standstill, not walking).
+        self._seconds: Dict[int, List[Any]] = {}
+        self._worst: Tuple[float, float] = (0.0, 0.0)       # (script seconds, seconds into the run)
 
     def frame(self, t: float, script_seconds: float, placed: Optional[Tuple[float, ...]],
               drawn: Optional[Tuple[float, ...]]) -> None:
@@ -126,16 +133,32 @@ class DemoStats:
             self.first_t = t
         self.last_t = t
         self.script_ms.append(script_seconds * 1000.0)
+        if script_seconds > self._worst[0]:
+            self._worst = (script_seconds, t - self.first_t)
         if placed is not None:
-            self._placed.add(tuple(round(float(v), 4) for v in placed))
+            key = tuple(round(float(v), 4) for v in placed)
+            self._placed.add(key)
+            bucket = self._seconds.setdefault(int(t - self.first_t), [set(), key, key])
+            bucket[0].add(key)
+            bucket[2] = key
         if drawn is not None:
             self._drawn.add(tuple(round(float(v), 4) for v in drawn))
+
+    def walking(self) -> Tuple[int, float]:
+        """(whole seconds the object moved in, mean distinct placed positions per second over them).
+        A second counts as walking when its last position is over :data:`WALKING_MIN_MOVE` from its
+        first, so the standstill at the demo's start and end is left out."""
+        counts = [len(b[0]) for b in self._seconds.values()
+                  if math.dist(b[1][:2], b[2][:2]) >= WALKING_MIN_MOVE]
+        return len(counts), (sum(counts) / len(counts) if counts else 0.0)
 
     def summary(self) -> str:
         span = max(self.last_t - (self.first_t or 0.0), 1e-6)
         if not self.script_ms:
             return "no frames"
-        return ("%d frames over %.1f s; script ms/frame median %.2f max %.2f; distinct own positions "
-                "placed %d (%.1f/s), drawn %d (%.1f/s)" % (
-                    len(self.script_ms), span, statistics.median(self.script_ms), max(self.script_ms),
-                    len(self._placed), len(self._placed) / span, len(self._drawn), len(self._drawn) / span))
+        seconds, rate = self.walking()
+        return ("%d frames over %.1f s (%.1f fps); script ms/frame median %.2f max %.2f (at %.1f s); distinct "
+                "own positions placed %d (%.1f/s), drawn %d (%.1f/s); walking %d s at %.1f placed positions/s" % (
+                    len(self.script_ms), span, len(self.script_ms) / span, statistics.median(self.script_ms),
+                    max(self.script_ms), self._worst[1], len(self._placed), len(self._placed) / span,
+                    len(self._drawn), len(self._drawn) / span, seconds, rate))

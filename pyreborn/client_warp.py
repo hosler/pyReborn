@@ -201,6 +201,17 @@ class WarpMixin:
         if not sent:
             self._restore_failed_warp("send_failed")
             return False
+        if self._original_flow and not hop and not in_grid(self.gmap_grid, level_name):
+            # The original-client flow announces no level name after the first level,
+            # and the server need not send a PLO_PLAYERWARP for a warp the client asked
+            # for. The reference client names the entered level by the destination it
+            # sent (m_player_unknown146, TClient.cpp:1321; TPlayer::enterServerLevel
+            # uses it, TPlayer.cpp:929), so the stream that follows belongs to it: the
+            # board must not be filed under the level we left, which would replace that
+            # level's cached board. A rejection puts the scope back (_restore_failed_warp).
+            self._level_scope = level_name
+            self._level_scope_segment = level_name
+            self._npc_level = level_name
         # The warp ends this tick's movement (see Client.movement_batch).
         self.end_tick_movement()
         # A level we hold is entered at once: the reference client sends the
