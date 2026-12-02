@@ -544,3 +544,35 @@ def test_cli_without_a_port_but_with_a_host_is_an_error():
     from pyreborn3d import app
     with pytest.raises(SystemExit):
         app.main(["--host", "example.com"])
+
+
+def test_refresh_while_a_list_request_is_in_flight_starts_no_second_request(tmp_path):
+    import threading
+    release = threading.Event()
+    calls = []
+
+    def slow_fetch(*a):
+        calls.append(a)
+        release.wait(5)
+        return [], ""
+
+    core, _saved = make_core(tmp_path, [], fetch=slow_fetch)
+    try:
+        core.start()
+        assert wait_for(lambda: len(calls) == 1)
+        for _ in range(5):
+            core.feed(Key(L.REFRESH))
+        assert len(calls) == 1
+        release.set()
+        assert wait_for(lambda: (core.tick(0.0), core.listing is None)[1])
+        core.feed(Key(L.REFRESH))              # the answer is in: refresh asks again
+        assert wait_for(lambda: len(calls) == 2)
+    finally:
+        release.set()
+
+
+def test_whitespace_only_or_padded_server_names_cannot_make_a_blank_row():
+    rows = L.rows_from_servers([entry(name=" " * 40), entry(name="    Realm   Two  ", ip="203.0.113.8"),
+                                entry(name="​‮ ", ip="203.0.113.9")])
+    names = sorted(r.name for r in rows)
+    assert names == ["(unnamed)", "(unnamed)", "Realm Two"]

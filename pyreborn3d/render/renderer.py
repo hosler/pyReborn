@@ -54,6 +54,14 @@ DEFAULT_SKY = DEFAULT_SKY_RGB
 LIGHT_TO = DEFAULT_LIGHT_TO
 AMBIENT = DEFAULT_AMBIENT
 LABEL_MAX_DISTANCE = 700.0
+#: Labels fade out with distance (metres from the camera to the anchor): sign text and object display text are
+#: gone at LABEL_TEXT_RANGE, player names and chat lines at LABEL_PLAYER_RANGE; the last LABEL_FADE_BAND metres
+#: ramp the opacity down. A label also hides behind opaque geometry: the depth test runs with the anchor pulled
+#: LABEL_DEPTH_BIAS toward the camera (a wall nearer than that to the anchor does not hide it).
+LABEL_TEXT_RANGE = 40.0
+LABEL_PLAYER_RANGE = 120.0
+LABEL_FADE_BAND = 6.0
+LABEL_DEPTH_BIAS = 0.6
 LABEL_TEXT_SIZE = 24
 CHAT_TEXT_SIZE = 22
 TEXT_CACHE_LIMIT = 256
@@ -219,15 +227,22 @@ void main() { f_color = vec4(mix(texture(u_tex, v_uv).rgb, u_fog_color, v_fog), 
 _LABEL_VERT = """
 #version 330
 uniform mat4 u_vp; uniform vec3 u_anchor; uniform vec2 u_size; uniform vec2 u_offset; uniform vec2 u_viewport;
+uniform float u_bias;
 in vec2 in_corner; out vec2 v_uv;
 void main() {
     vec4 c = u_vp * vec4(u_anchor, 1.0);
     vec2 px = u_offset + (in_corner - vec2(0.5, 0.0)) * u_size;
     c.xy += px * 2.0 / u_viewport * c.w;
-    c.z = max(c.z - 40.0, -c.w + 0.01);   // pull toward the camera: near terrain must not clip a label
+    c.z = max(c.z - u_bias, -c.w + 0.01);   // a small pull toward the camera, so the label is not cut by its own anchor
     gl_Position = c;
     v_uv = vec2(in_corner.x, 1.0 - in_corner.y);
 }
+"""
+_LABEL_FRAG = """
+#version 330
+uniform sampler2D u_tex; uniform float u_alpha;
+in vec2 v_uv; out vec4 f_color;
+void main() { vec4 t = texture(u_tex, v_uv); f_color = vec4(t.rgb, t.a * u_alpha); }
 """
 _OVERLAY_VERT = """
 #version 330
@@ -261,6 +276,14 @@ void main() {
     f_color = vec4(mix(u_horizon, u_zenith, t), 1.0);
 }
 """
+
+
+def label_fade(dist: float, limit: float) -> float:
+    """Opacity of a label ``dist`` metres from the camera: 1 up to ``limit - LABEL_FADE_BAND``, linear down to 0
+    at ``limit``, 0 beyond it (and for NaN)."""
+    if not dist < limit:
+        return 0.0
+    return min(1.0, (limit - dist) / LABEL_FADE_BAND)
 
 
 @dataclass
@@ -434,7 +457,7 @@ class Renderer:
         self.shader_cache: Optional[ShaderCache] = ShaderCache(ctx) if server_shaders else None
         self.object_shaders: Optional[ObjectShaders] = ObjectShaders(self.shader_cache) if server_shaders else None
         self.lit = ctx.program(vertex_shader=_LIT_VERT, fragment_shader=_LIT_FRAG)
-        self.label = ctx.program(vertex_shader=_LABEL_VERT, fragment_shader=_TEXT_FRAG)
+        self.label = ctx.program(vertex_shader=_LABEL_VERT, fragment_shader=_LABEL_FRAG)
         self.overlay = ctx.program(vertex_shader=_OVERLAY_VERT, fragment_shader=_TEXT_FRAG)
         self.sky = ctx.program(vertex_shader=_SKY_VERT, fragment_shader=_SKY_FRAG)
         self.shape_prog = ctx.program(vertex_shader=_SHAPE_VERT, fragment_shader=_SHAPE_FRAG)
@@ -1042,6 +1065,7 @@ class Renderer:
             return
         _set(self.label, "u_vp", space.gl_bytes(vp))
         _set(self.label, "u_viewport", (float(size[0]), float(size[1])))
+        _set(self.label, "u_bias", LABEL_DEPTH_BIAS)
         show_all = self._view.show_all_names
         for obj in objects:
             if self.labels_drawn >= MAX_LABELS:
@@ -1064,19 +1088,22 @@ class Renderer:
             y = 4.0
             if name:
                 color = tuple(obj.nick_color[:3]) if obj.nickname else (255, 255, 255)
-                y = self._draw_label(anchor, name, LABEL_TEXT_SIZE, color, y)
+                limit = LABEL_PLAYER_RANGE if obj.nickname else LABEL_TEXT_RANGE
+                y = self._draw_label(anchor, name, LABEL_TEXT_SIZE, color, y, label_fade(dist, limit))
             if chat:
-                self._draw_label(anchor, chat, CHAT_TEXT_SIZE, (255, 235, 120), y + 2.0)
+                self._draw_label(anchor, chat, CHAT_TEXT_SIZE, (255, 235, 120), y + 2.0,
+                                 label_fade(dist, LABEL_PLAYER_RANGE))
 
     def _draw_label(self, anchor: Tuple[float, float, float], text: str, size: int, color: Sequence[int],
-                    y_offset: float) -> float:
-        if self.labels_drawn >= MAX_LABELS:
+                    y_offset: float, alpha: float = 1.0) -> float:
+        if self.labels_drawn >= MAX_LABELS or alpha <= 0.0:
             return y_offset
         tex, w, h = self._text_texture(text, size, color)
         tex.use(0)
         _set(self.label, "u_anchor", anchor)
         _set(self.label, "u_size", (float(w), float(h)))
         _set(self.label, "u_offset", (0.0, y_offset))
+        _set(self.label, "u_alpha", float(alpha))
         self.label_vao.render(moderngl.TRIANGLES)
         self.labels_drawn += 1
         return y_offset + h

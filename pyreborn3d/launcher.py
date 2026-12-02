@@ -169,6 +169,12 @@ def valid_port(port: Any) -> bool:
     return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
+def row_text(value: Any, limit: int) -> str:
+    """List-server text for a row: printable (:func:`clean_text`), runs of white space (non-breaking spaces
+    included) collapsed and the ends trimmed, so a name of spaces cannot make a row that looks empty."""
+    return " ".join(clean_text(value, limit * 2).split())[:limit]
+
+
 @dataclass(frozen=True)
 class ServerRow:
     name: str
@@ -195,8 +201,8 @@ def rows_from_servers(entries: Any) -> List[ServerRow]:
                 continue
             players = e.player_count if isinstance(e.player_count, int) and not isinstance(e.player_count, bool) else 0
             rows.append(ServerRow(
-                name=clean_text(e.name, NAME_MAX) or "(unnamed)", players=max(0, min(players, PLAYERS_MAX)),
-                host=host, port=port, description=clean_text(e.description, DESCRIPTION_MAX),
+                name=row_text(e.name, NAME_MAX) or "(unnamed)", players=max(0, min(players, PLAYERS_MAX)),
+                host=host, port=port, description=row_text(e.description, DESCRIPTION_MAX),
                 is_3d=prefix == "3 " or clean_text(getattr(e, "display_name", ""), 4).startswith("3 ")))
         except (AttributeError, TypeError):
             continue

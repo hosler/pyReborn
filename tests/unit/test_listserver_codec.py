@@ -133,6 +133,14 @@ def test_list_server_text_is_cp1252_not_latin1():
     assert entry.name == "Alice’s"
 
 
+def test_list_server_utf8_name_is_decoded_not_mojibake():
+    # the live entry "Jojo's" with a typographic apostrophe arrives as UTF-8 (e2 80 99)
+    entry = parse_server_list(_entry_packet("Jojo\u2019s".encode("utf-8")), "host.test")[0]
+    assert entry.name == "Jojo\u2019s"
+    assert parse_server_list(_entry_packet("caf\u00e9".encode("latin-1")), "host.test")[0].name == "caf\u00e9"
+    assert parse_server_list(_entry_packet(b"\xe2\x80"), "host.test")[0].name == "\u00e2\u20ac"   # a cut sequence
+
+
 def test_auto_address_resolves_against_the_client_host_it_was_asked_for():
     client = ListServerClient("list.example.test")
     entry = client._parse_server_list(_entry_packet(b"H Test", b"$AUTO"))[0]

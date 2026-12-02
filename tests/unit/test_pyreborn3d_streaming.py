@@ -152,3 +152,24 @@ def test_settle_watch_needs_quiet_for_the_whole_window():
     assert not w.update(2.0, ghosts=11, pending=3)           # pending work does too
     assert not w.update(2.1, ghosts=11, pending=0)
     assert w.update(3.2, ghosts=11, pending=0)
+
+
+def test_a_flood_of_arrival_names_keeps_the_store_bounded_and_the_worker_quiet(tmp_path):
+    store = AssetStore(tmp_path)
+    try:
+        store.want(KIND_SHAPE, "never.3ds")
+        time.sleep(0.15)
+        for n in range(20000):
+            store.file_arrived("flood%d.png" % n + "x" * 100)
+        assert len(store._arrivals) <= assets_mod.MAX_ARRIVALS
+        assert len(store._missing_until) <= assets_mod.MAX_QUEUE and len(store._requests) <= assets_mod.MAX_QUEUE
+        listings = []
+        real = store._relist
+        store._relist = lambda now: (listings.append(now), real(now))[1]
+        for _ in range(50):
+            store.file_arrived("unrelated.png")      # nobody asked for it: no listing, no look
+        time.sleep(0.3)
+        assert listings == [] or len(listings) <= 2
+        assert store.shapes_failed == 0
+    finally:
+        store.close()

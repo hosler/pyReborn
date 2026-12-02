@@ -146,6 +146,8 @@ FRAME_READS = {
 
 #: (file, function, reads, why): direct time reads that stay.
 DIRECT_READS = {
+    ("listserver.py", "_recv_packets", 2,
+     "receive deadline of one list-server answer: a network wait on a client with no game clock"),
     ("game/ui.py", "_draw", 1,
      "TextInput caret blink phase: a widget draw with no clock path"),
     ("game/gs2_gui/base.py", "ticks_ms", 1,

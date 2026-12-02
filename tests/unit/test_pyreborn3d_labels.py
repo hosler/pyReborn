@@ -108,3 +108,90 @@ def test_render_show_all_adds_the_plain_names():
 
 def test_render_labels_hidden_with_the_hud():
     assert _frame(labels=False) == 0
+
+
+# -- depth and distance -------------------------------------------------------------------------------------------
+
+def test_label_fade_ramps_to_zero_at_the_limit():
+    from pyreborn3d.render.renderer import LABEL_FADE_BAND, label_fade
+    assert label_fade(10.0, 40.0) == 1.0
+    assert label_fade(40.0 - LABEL_FADE_BAND, 40.0) == 1.0
+    assert 0.0 < label_fade(40.0 - LABEL_FADE_BAND / 2, 40.0) < 1.0
+    assert label_fade(40.0, 40.0) == 0.0 and label_fade(300.0, 40.0) == 0.0
+    assert label_fade(float("nan"), 40.0) == 0.0
+
+
+def _label_mask(world, cam, objs, wall=False):
+    """Pixels that differ between the frame with labels and the same frame without: the label pixels."""
+    import numpy as np
+    from pyreborn3d.render.renderer import OffscreenTarget, Renderer, SceneView
+    ctx = _egl()
+    renderer = Renderer(ctx)
+    size = (320, 200)
+    target = OffscreenTarget(ctx, size)
+    renderer.update_terrain(world.terrain)
+    frames = []
+    for labels in (True, False):
+        renderer.render(world, cam, size, target.draw_target, [],
+                        SceneView(box_unit=1.8, labels_visible=labels))
+        frames.append(np.frombuffer(target.read_rgb(), dtype=np.uint8).astype(int))
+    renderer.release()
+    return int((np.abs(frames[0] - frames[1]).reshape(-1, 3).sum(axis=1) > 0).sum())
+
+
+def _scene(wall, sign_name="Sign: hello", nickname=""):
+    from pyreborn3d import World
+    from pyreborn3d.world import WorldObject
+    from .test_pyreborn3d_render import make_chunk
+    world = World()
+    world.terrain.square_size = 1      # a 32 m square of ground at x, y in [-128, -96]
+    # flat ground; the wall is a tall band of squares across the middle of the view
+    for cy in range(2):
+        for cx in range(2):
+            world.terrain.set_chunk(cx, cy, make_chunk(
+                lambda x, y, cx=cx, cy=cy: 1600 if (wall and cy == 0 and y >= 14) else 0))
+    o = WorldObject(1, "GameObject", name=sign_name, nickname=nickname, position=(-112.0, -98.0, 3.0))
+    world.objects[1] = o
+    world.field_of_view = 90
+    return world
+
+
+def _cam(y):
+    from pyreborn3d.render import space
+    return space.Camera(position=(-112.0, -98.0 + y, 6.0), yaw=0.0, pitch=0.0)
+
+
+def test_label_behind_a_wall_is_absent_and_present_without_it():
+    walled = _label_mask(_scene(True), _cam(-27.0), None)
+    open_ = _label_mask(_scene(False), _cam(-27.0), None)
+    assert open_ > 50
+    assert walled == 0
+
+
+def test_sign_text_is_cut_beyond_its_range_and_player_names_beyond_theirs():
+    from pyreborn3d.render.renderer import LABEL_PLAYER_RANGE, LABEL_TEXT_RANGE
+    near = LABEL_TEXT_RANGE - 15.0
+    far = LABEL_TEXT_RANGE + 5.0
+    assert _label_mask(_scene(False), _cam(-near), None) > 50
+    assert _label_mask(_scene(False), _cam(-far), None) == 0
+    # a player name (nickname) survives past the sign range, and goes at the player range
+    assert LABEL_PLAYER_RANGE > far
+    assert _label_mask(_scene(False, "G3DPlayer", nickname="bob"), _cam(-far), None) > 50
+    assert _label_mask(_scene(False, "G3DPlayer", nickname="bob"), _cam(-(LABEL_PLAYER_RANGE + 5.0)), None) == 0
+
+
+def test_text_fonts_are_one_descriptor_per_size_not_per_call():
+    """A pygame font keeps its file open: the per-size cache is a one-time cost (the launcher and the labels use
+    a handful of sizes), and drawing more text at the same sizes opens nothing more."""
+    import os
+    pytest.importorskip("pygame")
+    from pyreborn3d.render.text import render_text
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("needs /proc")
+    for size in (20, 22, 24):
+        render_text("warm", size)
+    before = len(os.listdir("/proc/self/fd"))
+    for n in range(50):
+        for size in (20, 22, 24):
+            render_text("text %d" % n, size)
+    assert len(os.listdir("/proc/self/fd")) == before

@@ -147,6 +147,8 @@ class LauncherCore:
     def _run(self, effects: List[Any]) -> None:
         for e in effects:
             if isinstance(e, Fetch):
+                if self.listing is not None:
+                    continue             # one request at a time: a hung list server must not collect threads
                 self.listing = ListFetch(self._fetch, self.list_host, self.list_port, e.account, e.password)
             elif isinstance(e, Connect):
                 self._connect(e)

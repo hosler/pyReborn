@@ -9,6 +9,7 @@ cp1252 text codepage.
 """
 
 import sys
+import time
 import random
 import zlib
 from dataclasses import dataclass
@@ -103,6 +104,24 @@ class ListServerResponse:
             self.servers = []
 
 
+#: The most a list-server answer may total before the reader stops (a real list is a few kilobytes).
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def decode_list_text(data: bytes) -> str:
+    """Decode list-server text. The reference codepage is cp1252, but some list-server entries arrive as UTF-8
+    (a registered name with a typographic apostrophe is the three bytes e2 80 99, which cp1252 shows as
+    ``\u00e2\u20ac\u2122``). Bytes that are valid UTF-8 with a multi-byte sequence are taken as UTF-8; anything
+    else (pure ASCII, a lone 0x92) stays cp1252. A cp1252 text that happens to form a valid UTF-8 sequence
+    is vanishingly rare."""
+    if any(b >= 0x80 for b in data):
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+    return data.decode('cp1252', errors='replace')
+
+
 # =============================================================================
 # Packet Parser Helper
 # =============================================================================
@@ -125,8 +144,12 @@ class PacketReader:
         return self._reader.read_gchar()
 
     def read_string(self) -> str:
-        """Read length-prefixed string (GUChar length + chars)."""
-        return self._reader.read_gstring()
+        """Read length-prefixed string (GUChar length + chars), see :func:`decode_list_text`."""
+        reader = self._reader
+        length = max(0, reader.read_gchar())
+        data = reader.data[reader.pos:reader.pos + length]
+        reader.pos += len(data)
+        return decode_list_text(data)
 
     def bytes_left(self) -> int:
         """Remaining bytes to read."""
@@ -222,16 +245,16 @@ def build_response(packets: List[Tuple[int, bytes]],
         # fields -- decoding them as latin-1 rendered 0x92 as U+0092 instead
         # of a right single quote.
         elif packet_id == LSPacketID.PLO_STATUS:
-            response.status = data.decode('cp1252', errors='replace')
+            response.status = decode_list_text(data)
 
         elif packet_id == LSPacketID.PLO_SITEURL:
-            response.site_url = data.decode('cp1252', errors='replace')
+            response.site_url = decode_list_text(data)
 
         elif packet_id == LSPacketID.PLO_UPGURL:
-            response.donate_url = data.decode('cp1252', errors='replace')
+            response.donate_url = decode_list_text(data)
 
         elif packet_id == LSPacketID.PLO_ERROR:
-            response.error = data.decode('cp1252', errors='replace')
+            response.error = decode_list_text(data)
             response.success = False
 
     return response
@@ -451,11 +474,16 @@ class ListServerClient:
 
         packets = []
         end_time = timeout
+        deadline = time.monotonic() + max(timeout, 0.0)
+        received = 0
 
         try:
             self._socket.settimeout(timeout)
 
             while True:
+                # A server that never goes quiet must not hold the reader past the timeout or past a sane size
+                if time.monotonic() >= deadline or received > MAX_RESPONSE_BYTES:
+                    break
                 # Receive data
                 try:
                     ready, _, _ = select.select([self._socket], [], [], 0.1)
@@ -468,6 +496,7 @@ class ListServerClient:
                         continue
 
                     chunk = self._socket.recv(65536)
+                    received += len(chunk)
                     if not chunk:
                         self._connected = False
                         break
