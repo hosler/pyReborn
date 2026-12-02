@@ -33,6 +33,12 @@ Vec3 = Tuple[float, float, float]
 DEFAULT_FOV_DEGREES = 90.0
 NEAR_PLANE = 0.4
 FAR_PLANE = 5000.0
+#: The near plane may grow with the camera's clearance above the ground, because nothing can be nearer than the
+#: ground and the 24-bit depth step grows with distance squared over the near plane: a camera 300 m up with the
+#: ground-level 0.4 m plane has a step of about 1.3 cm, enough to fight a shore 25 cm high.
+NEAR_MAX = 16.0
+NEAR_PER_CLEARANCE = 0.05
+NEAR_PER_OBJECT = 0.25     # and never beyond this share of the distance to the nearest object
 DEFAULT_SPEED = 30.0
 MIN_SCENE_RADIUS = 1.0
 PITCH_LIMIT = math.radians(89.0)
@@ -60,6 +66,18 @@ def vertical_fov(horizontal_degrees: float, aspect: float) -> float:
     """Vertical FOV in radians for a horizontal FOV in degrees."""
     half = math.radians(min(max(horizontal_degrees, 10.0), 170.0)) / 2.0
     return 2.0 * math.atan(math.tan(half) / max(aspect, 1e-6))
+
+
+def depth_near(base: float, clearance: float, nearest: float = math.inf) -> float:
+    """The near plane for a frame: ``base`` when the camera is low (or the inputs are unusable), up to
+    NEAR_MAX at a clearance of 320 m, held back to a quarter of the distance to the nearest object (the
+    centre of the closest drawn object) so nothing near the camera is clipped. Never below ``base``."""
+    if not (math.isfinite(clearance) and clearance > 0.0):
+        return base
+    near = min(NEAR_MAX, NEAR_PER_CLEARANCE * clearance)
+    if math.isfinite(nearest) and nearest >= 0.0:
+        near = min(near, NEAR_PER_OBJECT * nearest)
+    return max(base, near)
 
 
 def perspective(fov_y: float, aspect: float, near: float = NEAR_PLANE, far: float = FAR_PLANE) -> np.ndarray:

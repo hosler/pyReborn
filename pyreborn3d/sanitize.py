@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Any, List, Sequence, Tuple
 
 NAME_MAX = 64          # object name, nickname, class name, asset name
@@ -110,6 +111,7 @@ def usable_asset_name(name: str) -> bool:
             and ":" not in name and all(32 <= ord(c) < 127 for c in name))
 
 
+@lru_cache(maxsize=4096)
 def image_key(name: str) -> str:
     """The lookup key for a texture name: lower case, no directory, no extension; '' if unusable."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()

@@ -14,7 +14,7 @@ or Q/E and the arrow keys orbit the camera around the character in third person 
 person (look in the free camera), the scroll wheel or [ and ] zoom the third-person camera, Space jumps (flies up
 in the free camera), Left Ctrl goes down (free camera), Left Shift runs (boosts the free camera), Tab cycles
 third person / free camera / first person, Enter opens the chat line (Enter sends, Esc cancels), F1 shows or hides
-the HUD, [ and ] halve and double the free-flight speed in the free camera. With no control object
+the HUD and the labels, F3 labels every object (by default only players and objects with display text), [ and ] halve and double the free-flight speed in the free camera. With no control object
 the free camera starts at the selected Camera ghost (else the first, else back from the centroid of the
 objects). With a Camera as the control object the camera IS the control object and flies. When the link closes
 the HUD says why and the window stays open, still responsive, until it is closed.
@@ -63,6 +63,8 @@ AUTO_VIEW_REFRESH_S = 0.5
 ASSET_WAIT_S = 12.0        # screenshot: how long to wait for the session's file requests
 TEXTURE_SETTLE_S = 3.5      # screenshot: keep rendering this long after the last request or load (a file that
                            # arrives is found by the store's next listing and retry, up to ~3 s)
+WAIT_ASSETS_CAP_S = 60.0     # screenshot --wait-assets: the longest wait
+SETTLE_QUIET_S = 1.0         # ... and how long everything must stay unchanged
 MAX_EXTRA_FRAMES = 600     # screenshot: frames added while the store still has files to load
 SCRIPT_NEAR_MAX = 0.05     # a script camera's near plane at most (the hosted scripts' character is 0.35 tall)
 LAYER_IMAGE_CACHE = 64
@@ -136,7 +138,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--frames", type=int, default=30, help="screenshot: frames to render after the control object")
     p.add_argument("--camera", metavar="x,y,z,yaw,pitch", help="start (and, offscreen, stay) at a free camera")
     p.add_argument("--timeout", type=float, default=30.0, help="how long to wait for the control object")
-    p.add_argument("--no-hud", action="store_true")
+    p.add_argument("--no-hud", action="store_true", help="no HUD and no object labels")
+    p.add_argument("--show-names", action="store_true",
+                   help="a label over every object (the window's F3 key); by default only players and display text")
     p.add_argument("--no-terrain-cache", action="store_true", help="ask for every terrain chunk; keep no cache")
     p.add_argument("--assets", metavar="DIR", help="directory to load shapes and textures from "
                    "(default: the session's download cache for this host and port)")
@@ -155,6 +159,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-port", type=int, default=None, help="launcher: the Local row's port (default 14950)")
     p.add_argument("--launcher-steps", metavar="STEPS", help="offscreen: script the launcher (see launcher_app.py)")
     p.add_argument("--launcher-prefs-file", metavar="PATH", help="launcher: use this file for recent servers")
+    p.add_argument("--wait-assets", type=float, nargs="?", const=WAIT_ASSETS_CAP_S, default=0.0, metavar="SECONDS",
+                   help="screenshot: keep rendering until every shape and picture the scene names has loaded or "
+                        "failed and nothing changed for a second, at most SECONDS (default %g) after the "
+                        "control object; replaces a guessed --frames" % WAIT_ASSETS_CAP_S)
     p.add_argument("--settle", type=float, default=4.0,
                    help="screenshot: with ghosts but no control object, wait this long after the last new ghost")
     return p
@@ -169,9 +177,28 @@ def make_asset_store(args: argparse.Namespace):
 
 
 def attach_textures(renderer, session: Session3D) -> None:
-    """Texture names a loaded shape holds go to the session as file requests; refusals stay refused."""
+    """Texture names a loaded shape holds go to the session as file requests; refusals stay refused; a file the
+    session stores is looked for by the asset store at once (not after its retry pause)."""
     renderer.gpu.texture_sink = session.want_textures
     renderer.gpu.refused_textures = session.textures_refused
+    if renderer.gpu.store is not None:
+        session.file_listener = renderer.gpu.store.file_arrived
+
+
+class SettleWatch:
+    """True once nothing has changed for ``quiet`` seconds: no pending asset work and the same number of ghosts.
+    Any pending work or a changed ghost count restarts the window; the first look is never settled."""
+
+    def __init__(self, quiet: float = 1.0) -> None:
+        self.quiet = quiet
+        self._since: Optional[float] = None
+        self._ghosts = -1
+
+    def update(self, now: float, ghosts: int, pending: int) -> bool:
+        if self._since is None or ghosts != self._ghosts or pending > 0:
+            self._since, self._ghosts = now, ghosts
+            return False
+        return now - self._since >= self.quiet
 
 
 def parse_size(text: str) -> Tuple[int, int]:
@@ -190,10 +217,10 @@ def _num_or_zero(value) -> float:
 #: The one-line key hint under the HUD, per camera mode.
 KEY_HINTS = {
     "script": "arrows/WASD walk   Shift slow   right-drag orbit   F8 walk/free camera   PgUp/PgDn up/down   "
-              "Enter: chat   F1: hide",
-    "third": "WASD move   mouse/Q/E/arrows orbit   wheel or [ ] zoom   Tab: camera   Enter: chat   F1: hide",
-    "first": "WASD move   mouse/Q/E turn   Tab: camera   Enter: chat   F1: hide",
-    "free": "WASD fly   mouse/Q/E look   Space/Ctrl up/down   [ ] speed   Tab: camera   Enter: chat   F1: hide",
+              "Enter: chat   F1: hide   F3: names",
+    "third": "WASD move   mouse/Q/E/arrows orbit   wheel or [ ] zoom   Tab: camera   Enter: chat   F1: hide   F3: names",
+    "first": "WASD move   mouse/Q/E turn   Tab: camera   Enter: chat   F1: hide   F3: names",
+    "free": "WASD fly   mouse/Q/E look   Space/Ctrl up/down   [ ] speed   Tab: camera   Enter: chat   F1: hide   F3: names",
 }
 
 
@@ -397,11 +424,11 @@ class LayerImages:
         return image
 
 
-def scene_view(frame: Frame):
+def scene_view(frame: Frame, labels_visible: bool = True, show_all_names: bool = False):
     from .render.renderer import SceneView
     return SceneView(poses=frame.poses, hide_index=frame.own_index if not frame.avatar_visible else -1,
                      own_index=frame.own_index, box_unit=frame.box_unit, chat_lines=frame.chat_lines,
-                     entry_line=frame.entry_line)
+                     entry_line=frame.entry_line, labels_visible=labels_visible, show_all_names=show_all_names)
 
 
 def save_png(target, size: Tuple[int, int], path: str) -> None:
@@ -422,6 +449,7 @@ def run_offscreen(args: argparse.Namespace, session: Session3D) -> int:
 
 def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> int:
     """The offscreen game run on an existing context; the renderer, target and asset worker are released at the end."""
+    from .render.gpu_assets import unresolved_assets
     from .render.renderer import OffscreenTarget, Renderer
 
     size = parse_size(args.size)
@@ -465,6 +493,10 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
         script_fit_at = -1e9
         frames_left, extra = max(args.frames, 1), MAX_EXTRA_FRAMES
         settle_until = 0.0
+        watch = SettleWatch(SETTLE_QUIET_S)
+        wait_until = time.monotonic() + args.wait_assets if args.wait_assets > 0 else 0.0
+        settled_after: Optional[float] = None
+        wait_began = time.monotonic()
         shots, drawn, last = 0, 0, time.monotonic()
         ui = WindowScriptUI(session, args) if session.scripts is not None else None   # the same overlay as the window
         demo_stats = DemoStats()
@@ -476,6 +508,17 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
             if args.demo:
                 if play.demo_done or now > demo_end:
                     break
+            elif wait_until:
+                pending = (len(session._asset_queue) + len(session._asset_inflight) + store.pending
+                           + unresolved_assets(session.world, renderer.gpu))
+                settled = watch.update(now, len(session.world.objects), pending)
+                if frames_left <= 0 and (settled or now >= wait_until):
+                    settled_after = now - wait_began
+                    if not settled:
+                        print("--wait-assets: gave up after %.1f s with %d assets unresolved" % (
+                            settled_after, pending), flush=True)
+                    break
+                frames_left -= 1
             else:
                 if store.busy or not session.assets_idle:
                     settle_until = now + TEXTURE_SETTLE_S    # a shape's textures are asked for once it has loaded
@@ -513,7 +556,8 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
             guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
             guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
-                      [] if args.no_hud else hud_lines(session, camera, 0.0, frame, renderer=renderer), scene_view(frame))
+                      [] if args.no_hud else hud_lines(session, camera, 0.0, frame, renderer=renderer),
+                      scene_view(frame, not args.no_hud, args.show_names))
             session.report_field_of_view(camera.horizontal_fov)         # what was just drawn with
             drawn += 1
             if args.screenshot_every > 0 and args.screenshot_dir and drawn % args.screenshot_every == 0:
@@ -540,6 +584,8 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
                                             session.link_state.value if session.link_state else "-"), flush=True)
         if args.screenshot:
             save_png(target, size, args.screenshot)
+        if settled_after is not None:
+            print("assets settled after %.2f s of rendering (%d frames)" % (settled_after, drawn), flush=True)
         print("saved %s (%dx%d); chunks %d, triangles %d, objects drawn %d, labels %d" % (
             args.screenshot or "-", size[0], size[1], session.world.terrain.chunk_count, renderer.triangles,
             renderer.objects_drawn, renderer.labels_drawn), flush=True)
@@ -818,6 +864,8 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
             inp.request_cycle_camera()
         elif key == glfw.KEY_F1:
             inp.toggle_hud()
+        elif key == glfw.KEY_F3:
+            inp.toggle_names()
         elif key in (glfw.KEY_LEFT_BRACKET, glfw.KEY_RIGHT_BRACKET) and frame.mode == "third" and frame.controlled:
             inp.add_zoom(-2.0 if key == glfw.KEY_LEFT_BRACKET else 2.0)       # third person: [ closer, ] farther
         elif key == glfw.KEY_LEFT_BRACKET:
@@ -935,7 +983,7 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
                 if now - hud_at >= HUD_REFRESH_S:
                     hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0], renderer)), now
                 guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen,
-                          hud if inp.hud_visible else [], scene_view(frame))
+                          hud if inp.hud_visible else [], scene_view(frame, inp.hud_visible, inp.names_visible))
                 session.report_field_of_view(camera.horizontal_fov)     # what was just drawn with
             glfw.swap_buffers(window)
             spare = FRAME_TARGET_S - (time.monotonic() - now)

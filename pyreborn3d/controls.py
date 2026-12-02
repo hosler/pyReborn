@@ -288,6 +288,7 @@ class InputState:
         self.run = False
         self.chat = ChatEntry()
         self.hud_visible = True
+        self.names_visible = False    # debugging: a label over every object, not only players and text
         self._look_yaw = 0.0
         self._look_pitch = 0.0
         self._zoom = 0.0
@@ -320,6 +321,9 @@ class InputState:
 
     def toggle_hud(self) -> None:
         self.hud_visible = not self.hud_visible
+
+    def toggle_names(self) -> None:
+        self.names_visible = not self.names_visible
 
     def take_look(self) -> Tuple[float, float]:
         out = (self._look_yaw, self._look_pitch)

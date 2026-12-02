@@ -156,12 +156,12 @@ def test_both_draw_paths_get_the_same_model_rotation(monkeypatch):
         r = R.Renderer.__new__(R.Renderer)
         r._view, r.environment, r._effs, r._overrides = R.SceneView(), None, {}, store
         r.overrides_applied = r.pose_scales_ignored = r.server_draws = 0
-        r._programs = {}
+        r._programs, r._matrix_cache = {}, {}
         r.gpu = SimpleNamespace(shape=lambda name: SimpleNamespace(parts=[object()]))
         monkeypatch.setattr(r, "_server_program", lambda index, ov, s=server: object() if s else None,
                             raising=False)
         r._draw_shape_server = lambda shape, program, model, normal, lit, s=server: got.__setitem__(s, model)
-        r._draw_shape = lambda shape, model, normal, lit, s=server: got.__setitem__(s, model)
+        r._draw_shape = lambda shape, model, normal, lit, *cached, s=server: got.__setitem__(s, model)
         r._draw_objects(world, [obj])
     rot = {k: m[:3, :3] / np.linalg.norm(m[:3, :3], axis=0) for k, m in got.items()}
     assert np.allclose(rot[True], rot[False], atol=1e-12)

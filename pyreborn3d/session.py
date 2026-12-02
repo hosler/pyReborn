@@ -107,6 +107,9 @@ class Session3D:
         self._asset_seen: Set[str] = set()
         self._asset_queue: Deque[str] = deque()
         self._asset_inflight: Set[str] = set()
+        #: Called with the name of every file the TCP side stores in the cache (the app points it at the asset
+        #: store, which then looks for that file at once).
+        self.file_listener: Optional[Callable[[str], None]] = None
         self._inflight_since: Dict[str, float] = {}
         # Textures that downloaded shapes name (bare lower-cased stems), by outcome.
         self._texture_names: Set[str] = set()
@@ -173,6 +176,10 @@ class Session3D:
             return False
         self.note("tcp connected; login as %s" % self.account)
         self.client.add_packet_listener(PACKET_SERVERLIST_CONNECTED, self._on_serverlist_connected)
+        try:
+            self.client.add_listener("on_file", self._on_file_stored)
+        except Exception as exc:     # a client without listener slots: the store falls back to its retry pause
+            self.note("file listener unavailable: %s" % clean_text(exc, 100))
         if not self.client.login(self.account, self.password, timeout=self.login_timeout):
             self.failure = "tcp login failed: %s" % (getattr(self.client, "disconnect_reason", "") or "no answer")
             self.note(self.failure)
@@ -180,6 +187,14 @@ class Session3D:
         self.tcp_logged_in = True
         self.note("tcp login accepted")
         return True
+
+    def _on_file_stored(self, name: Any, _data: Any = None) -> None:
+        listener = self.file_listener
+        if listener is not None and isinstance(name, str):
+            try:
+                listener(name)
+            except Exception as exc:       # a broken listener must not stop the TCP pump
+                self.note("file listener failed: %s" % clean_text(exc, 100))
 
     def _on_serverlist_connected(self, data: bytes) -> None:
         self.serverlist_connected = True

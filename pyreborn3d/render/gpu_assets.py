@@ -168,3 +168,38 @@ class GpuAssets:
         self.texture_bytes = 0
         if self.store is not None:
             self.store.close()
+
+
+def unresolved_assets(world: Any, gpu: "GpuAssets") -> int:
+    """How many shapes and textures the scene names that are neither loaded nor given up on: the shape files
+    of the world's objects, the pictures of the loaded shapes' parts and of the terrain's materials. Zero means
+    everything the next frame would draw has been resolved (a failed or refused file counts as resolved: it
+    draws as the box or the flat colour). Zero too without a store."""
+    if gpu.store is None:
+        return 0
+    pending: Set[str] = set()
+    shape_seen: Set[str] = set()
+    for obj in getattr(world, "objects", {}).values():
+        if getattr(obj, "class_name", "") != "GameObject" or not obj.shape:
+            continue
+        key = shape_key(obj.shape)
+        if not key or not key.endswith(SHAPE_EXTENSIONS) or key in shape_seen:
+            continue
+        shape_seen.add(key)
+        shape = gpu.shapes.get(key)
+        if shape is None:
+            if key not in gpu._failed_shapes:
+                pending.add("shape:" + key)
+            continue
+        for part in shape.parts:
+            if part.texture:
+                _note_texture(gpu, part.texture, pending)
+    for name in getattr(world, "materials", ()) or ():
+        _note_texture(gpu, name, pending)
+    return len(pending)
+
+
+def _note_texture(gpu: "GpuAssets", name: str, pending: Set[str]) -> None:
+    key = image_key(name)
+    if key and key not in gpu.textures and key not in gpu._failed_textures and key not in gpu.refused_textures:
+        pending.add("image:" + key)

@@ -38,7 +38,8 @@ MAX_DONE = 4                     # finished results waiting for the frame thread
 MAX_LISTING = 20000
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 RELIST_S = 1.0
-RETRY_MISSING_S = 2.0
+RETRY_MISSING_S = 2.0            # a missing file is looked for again after this (a file the session stores skips it)
+MAX_ARRIVALS = 256
 WANT_TTL_S = 5.0
 FRAME_BUDGET_S = 0.008
 SHAPE_PARSE_BUDGET_S = 20.0      # session total; real files take 1 to 30 ms each
@@ -93,6 +94,8 @@ class AssetStore:
         self._by_name: Dict[str, str] = {}
         self._images: Dict[str, Dict[str, str]] = {}
         self._listed_at = -1e9
+        self._relist_now = False
+        self._arrivals: Dict[str, float] = {}      # key (lower-cased name and its stem) -> when it was stored
 
     # -- frame-thread side ----------------------------------------------------
 
@@ -116,6 +119,29 @@ class AssetStore:
                 self._thread = threading.Thread(target=self._work, name="pyreborn3d-assets", daemon=True)
                 self._thread.start()
             self._cond.notify()
+
+    def file_arrived(self, name: str) -> None:
+        """The session stored ``name`` (a file it downloaded): a request that found nothing for it is looked at
+        again now instead of after RETRY_MISSING_S, and the directory is listed afresh. Names nobody asked for
+        change nothing. Never blocks on I/O."""
+        low = name.strip().lower() if isinstance(name, str) else ""
+        if not low:
+            return
+        keys = {low, image_key(low)} - {""}
+        now = time.monotonic()
+        with self._cond:
+            if self._closed:
+                return
+            if len(self._arrivals) >= MAX_ARRIVALS:
+                self._arrivals.clear()
+            for key in keys:
+                self._arrivals[key] = now
+            woke = [item for item in self._missing_until if item[1] in keys]
+            for item in woke:
+                del self._missing_until[item]
+            if woke or any(item[1] in keys for item in self._requests):
+                self._relist_now = True
+                self._cond.notify()
 
     @property
     def busy(self) -> bool:
@@ -212,15 +238,16 @@ class AssetStore:
                 if self._closed:
                     return
                 self._inflight = item
+            began = time.monotonic()
             try:
                 result = self._process(item)       # type: ignore[arg-type]
             except Exception:                      # a hostile file must never end the worker
                 result = None
-            if self._finish(item, result):       # type: ignore[arg-type]
+            if self._finish(item, result, began):  # type: ignore[arg-type]
                 return
             time.sleep(WORKER_PAUSE_S)
 
-    def _finish(self, item: _Item, result: object) -> bool:
+    def _finish(self, item: _Item, result: object, began: float = 0.0) -> bool:
         """Record one processed request; True when the store was closed meanwhile.
 
         A finished result stays in ``_wanted`` until :meth:`take` hands it out. Dropping it here would
@@ -233,7 +260,10 @@ class AssetStore:
                 return True
             now = time.monotonic()
             if result is _MISSING:
-                self._missing_until[item] = now + RETRY_MISSING_S
+                # the file was stored while this look was under way: look once more at once
+                stored_meanwhile = self._arrivals.get(item[1], -1.0) >= began
+                self._missing_until[item] = now if stored_meanwhile else now + RETRY_MISSING_S
+                self._relist_now = self._relist_now or stored_meanwhile
                 self._requests.append(item)
             else:
                 self._missing_until.pop(item, None)
@@ -266,7 +296,8 @@ class AssetStore:
         if self.directory is None:
             return None
         now = time.monotonic()
-        if now - self._listed_at >= RELIST_S:
+        if self._relist_now or now - self._listed_at >= RELIST_S:
+            self._relist_now = False
             self._relist(now)
         if kind == KIND_SHAPE:
             real = self._by_name.get(key) if key.endswith(SHAPE_EXTENSIONS) else None

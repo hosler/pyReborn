@@ -17,6 +17,7 @@ hosted-server-scripts.md section 2.5), counted in ``pose_scales_ignored``, so th
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from ..sanitize import clamp_floats, clean_text, finite
 from ..world import (DEFAULT_AMBIENT, DEFAULT_LIGHT_TO, DEFAULT_SKY_RGB, DEFAULT_VISIBLE_DISTANCE,
                      EffectiveEnvironment, EffectiveObject, effective_environment, effective_object,
                      resolved_override)
-from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, draws_tag, part_appearance, shape_color
+from .shapes import FLAG_HIDDEN, OWN_COLOR, BOX_EXTENT, box_mesh, label_lines, part_appearance, shape_color
 from .terrain_mesh import TEXTURE_SQUARES, build_chunk_mesh, textured_groups, with_neighbours
 from .text import render_block, render_text
 
@@ -55,7 +56,6 @@ AMBIENT = DEFAULT_AMBIENT
 LABEL_MAX_DISTANCE = 700.0
 LABEL_TEXT_SIZE = 24
 CHAT_TEXT_SIZE = 22
-CHAT_MAX_CHARS = 90
 TEXT_CACHE_LIMIT = 256
 #: Per-frame work bounds (a ghost table can hold 4096 objects; terrain can be resent in a flood).
 MAX_LABELS = 64
@@ -64,7 +64,7 @@ MAX_DRAW_CALLS = 2048     # shape parts plus boxes per frame, nearest objects fi
 FIGURES_FULL = 64         # nearest players drawn as the full figure; the rest are one slim box each
 OBJECT_TIME_BUDGET_S = 0.012   # wall time one frame's object pass may spend before it stops drawing more
 MAX_CHUNK_REBUILDS = 8
-LABEL_NAME_CHARS = 64
+MATRIX_CACHE_LIMIT = 4096   # object transforms whose matrices are kept between frames
 MAX_VISIBLE_DISTANCE = 100000.0
 MAX_MATERIALS = 32
 #: The real client stops drawing an object whose centre is more than about 1000-1050 units from the camera, all
@@ -148,7 +148,7 @@ void main() {
 """
 _WATER_VERT = """
 #version 330
-uniform mat4 u_vp; uniform float u_time; uniform float u_wave; uniform float u_bias;
+uniform mat4 u_vp; uniform float u_time; uniform float u_wave; uniform float u_bias_k; uniform float u_bias_step;
 in vec3 in_pos;
 out vec3 v_world;
 void main() {
@@ -157,7 +157,7 @@ void main() {
     vec3 p = vec3(in_pos.xy, in_pos.z + h);
     v_world = p;
     gl_Position = u_vp * vec4(p, 1.0);
-    gl_Position.z -= u_bias * gl_Position.w;
+    gl_Position.z -= u_bias_k / gl_Position.w + u_bias_step * gl_Position.w;   // metres + depth steps
 }
 """
 _WATER_FRAG = """
@@ -276,6 +276,8 @@ class SceneView:
     hide_index: int = -1
     own_index: int = -1      # no name label or chat bubble over the own avatar (the real client draws none)
     box_unit: float = 0.0
+    show_all_names: bool = False    # the debugging key: a label over every object
+    labels_visible: bool = True     # False with the HUD off
     chat_lines: Sequence[str] = ()
     entry_line: str = ""
 
@@ -316,10 +318,25 @@ def select_visible(objects: Any, poses: Dict[int, Any], overrides: Dict[int, Any
     return [objs[i] for i in order if np.isfinite(d2[i])]
 
 
+_NO_UNIFORM = object()
+
+
 def _set(prog: moderngl.Program, name: str, value: Any) -> None:
-    if name in prog:
-        uniform = prog[name]
-        uniform.write(value) if isinstance(value, (bytes, bytearray)) else setattr(uniform, "value", value)
+    """Write a uniform the program has (one that was optimised out is skipped). The uniform objects are looked up
+    once per program and name: the object pass sets a few of them per part per object per frame."""
+    cache = getattr(prog, "_uniform_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            prog._uniform_cache = cache          # type: ignore[attr-defined]
+        except AttributeError:
+            pass
+    uniform = cache.get(name, _NO_UNIFORM)
+    if uniform is _NO_UNIFORM:
+        uniform = cache[name] = prog[name] if name in prog else None
+    if uniform is None:
+        return
+    uniform.write(value) if isinstance(value, (bytes, bytearray)) else setattr(uniform, "value", value)
 
 
 def sky_colors(sky: Any) -> Tuple[Tuple[float, float, float], Tuple[float, float, float], float]:
@@ -466,7 +483,10 @@ class Renderer:
         self._view = SceneView()
         self._panel: Dict[str, Tuple[Tuple[str, ...], Any]] = {}
         self.triangles = 0
+        self._matrix_cache: Dict[Tuple[float, ...], Any] = {}
+        self._part_look: Any = None            # the colour and texture flag last written to the shape program
         self.labels_drawn = 0
+        self.depth_near = space.NEAR_PLANE      # the near plane of the last frame (see _depth_camera)
         self.objects_drawn = 0
         self.draw_calls = 0
         self._effs: Dict[int, Tuple[Any, EffectiveObject]] = {}
@@ -561,9 +581,12 @@ class Renderer:
         self.gpu.update()
         self._effs = {}
         self._overrides = getattr(world, "overrides", None)
+        objects = self._visible_objects(world, camera.eye)
+        camera = self._depth_camera(world, camera, objects)
         self.pose_scales_ignored = 0
         self.overrides_applied = 0
         self.server_draws = 0
+        self._part_look = None
         self._programs = {}
         if self.shader_cache is not None:
             self.shader_cache.begin_frame()
@@ -606,10 +629,9 @@ class Renderer:
             mesh.vao.render(moderngl.TRIANGLES)
         self._draw_textured_terrain(world, eye, env, vp)
 
-        objects = self._visible_objects(world, eye)
         self._draw_shadows(world, objects, vp)
         self._draw_objects(world, objects)
-        self._draw_water(world, eye, env, vp)
+        self._draw_water(world, eye, env, vp, camera.near, camera.far)
 
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA
@@ -620,6 +642,28 @@ class Renderer:
         self._draw_hud(hud_lines, size)
         self._draw_chat_panels(self._view, size)
         ctx.depth_mask = True
+
+    def _depth_camera(self, world: Any, camera: space.Camera, objects: List[Any]) -> space.Camera:
+        """The camera with this frame's near plane: grown with the clearance above the terrain under the eye
+        (:func:`space.depth_near`), so a high camera over a large scene keeps its depth resolution. The caller's
+        camera is not changed; with no terrain under the eye (none yet, a hole, an unarrived chunk) the base
+        plane stands."""
+        self.depth_near = camera.near
+        if not world.terrain.chunk_count:
+            return camera
+        eye = camera.eye
+        sample = sample_terrain(world.terrain, eye[0], eye[1])
+        ground = sample.height if sample.height is not None else (0.0 if sample.status == OUTSIDE else None)
+        if ground is None:
+            return camera
+        nearest = math.inf
+        if objects:
+            nearest = float(np.linalg.norm(np.asarray(objects[0].position, dtype=np.float64) - eye))
+        near = space.depth_near(camera.near, float(eye[2]) - ground, nearest)
+        if near == camera.near or near >= camera.far * 0.5:
+            return camera
+        self.depth_near = near
+        return dataclasses.replace(camera, near=near)
 
     @staticmethod
     def _light_uniforms(env: EffectiveEnvironment, eye: np.ndarray) -> List[Tuple[str, Any]]:
@@ -651,11 +695,12 @@ class Renderer:
                     tex.use(unit)
                 mesh.vao.render(moderngl.TRIANGLES)
 
-    def _draw_water(self, world: Any, eye: np.ndarray, env: EffectiveEnvironment, vp: np.ndarray) -> None:
+    def _draw_water(self, world: Any, eye: np.ndarray, env: EffectiveEnvironment, vp: np.ndarray,
+                    near: float, far: float) -> None:
         """Water blocks: translucent surfaces after every opaque pass (terrain, shapes, shadows), before labels
         and overlays. Depth-tested but not depth-writing, so terrain and objects below show through and a later
         surface is not hidden by an earlier one; blocks are drawn far to near. The surface is biased toward the
-        camera in clip space (water.DEPTH_BIAS) so it wins an exact tie with the terrain at the shoreline."""
+        camera (water.bias_terms: centimetres, not a depth fraction) so it wins a tie with the terrain at the shoreline."""
         surfs = water_mod.surfaces(getattr(world, "water", None) or {})
         self.water_drawn = 0
         live = {s.index for s in surfs}
@@ -671,7 +716,9 @@ class Renderer:
             if name in ("u_cam", "u_fog_color", "u_fog_range"):
                 _set(prog, name, val)
         _set(prog, "u_vp", space.gl_bytes(vp))
-        _set(prog, "u_bias", water_mod.DEPTH_BIAS)
+        bias_k, bias_step = water_mod.bias_terms(near, far)
+        _set(prog, "u_bias_k", bias_k)
+        _set(prog, "u_bias_step", bias_step)
         _set(prog, "u_repeat", water_mod.TEXTURE_METRES)
         _set(prog, "u_time", float(self.water_clock() % water_mod.WAVE_PERIOD))
         _set(prog, "u_tex", 0)
@@ -886,10 +933,10 @@ class Renderer:
                 rows.append((*pos, angle, *(OWN_COLOR if own else shape_color(shape_name or obj.name))))
                 self.objects_drawn += 1
                 continue
-            model = space.model_matrix(pos, axis, angle, scale)
-            normal = space.normal_matrix(axis, angle, scale)
-            if not (np.isfinite(model).all() and np.isfinite(normal).all()):
+            mats = self._matrices(pos, axis, angle, scale)
+            if mats is None:
                 continue    # never let a non-finite value reach a matrix
+            model, normal, model_b, normal_b = mats
             shape = self.gpu.shape(shape_name) if shape_name else None
             program = self._programs.get(obj.index)
             if shape is not None and program is not None and self.draw_calls + len(shape.parts) <= MAX_DRAW_CALLS:
@@ -900,7 +947,7 @@ class Renderer:
                 self.server_draws += 1
                 continue
             if shape is not None and self.draw_calls + len(shape.parts) <= MAX_DRAW_CALLS:
-                self._draw_shape(shape, model, normal, lit)
+                self._draw_shape(shape, model, normal, lit, model_b, normal_b)
                 self.draw_calls += len(shape.parts)
                 self.shapes_drawn += 1
                 self.objects_drawn += 1
@@ -949,20 +996,40 @@ class Renderer:
             self._draw_shape(_OnePart(part), native, normal, lit)
         self.ctx.enable(moderngl.CULL_FACE)
 
-    def _draw_shape(self, shape: Any, model: np.ndarray, normal: np.ndarray, lit: float) -> None:
+    def _matrices(self, pos: Any, axis: Any, angle: float, scale: Any) -> Optional[Tuple[np.ndarray, np.ndarray, bytes, bytes]]:
+        """(model, normal matrix, their GL bytes) for a transform, None when any value is non-finite. Objects
+        mostly stand still, so the result is kept by transform (bounded; cleared when full)."""
+        key = (*pos, *axis, angle, *scale)
+        hit = self._matrix_cache.get(key)
+        if hit is None:
+            model = space.model_matrix(pos, axis, angle, scale)
+            normal = space.normal_matrix(axis, angle, scale)
+            hit = (model, normal, space.gl_bytes(model), space.gl_bytes(normal)) \
+                if np.isfinite(model).all() and np.isfinite(normal).all() else False
+            if len(self._matrix_cache) >= MATRIX_CACHE_LIMIT:
+                self._matrix_cache.clear()
+            self._matrix_cache[key] = hit
+        return hit or None
+
+    def _draw_shape(self, shape: Any, model: np.ndarray, normal: np.ndarray, lit: float,
+                    model_b: Optional[bytes] = None, normal_b: Optional[bytes] = None) -> None:
         prog = self.shape_prog
-        _set(prog, "u_model", space.gl_bytes(model))
-        _set(prog, "u_normal", space.gl_bytes(normal))
+        _set(prog, "u_model", model_b if model_b is not None else space.gl_bytes(model))
+        _set(prog, "u_normal", normal_b if normal_b is not None else space.gl_bytes(normal))
         _set(prog, "u_lit", lit)
         self.ctx.disable(moderngl.CULL_FACE)
         for part in shape.parts:
             tex = self.gpu.texture(part.texture) if part.texture else None
             colour, use_tex = part_appearance(part.color, part.texture, tex.size if tex is not None else None)
             tex = tex if use_tex else None
-            _set(prog, "u_color", colour)
-            _set(prog, "u_use_tex", 1.0 if tex is not None else 0.0)
+            look = (colour, tex is not None)
+            if look != self._part_look:               # most parts of most objects repeat the previous look
+                self._part_look = look
+                _set(prog, "u_color", colour)
+                _set(prog, "u_use_tex", 1.0 if tex is not None else 0.0)
             if tex is not None:
-                tex.repeat_x = tex.repeat_y = True
+                if not tex.repeat_x:
+                    tex.repeat_x = tex.repeat_y = True
                 tex.use(0)
             part.vao.render(moderngl.TRIANGLES)
         self.ctx.enable(moderngl.CULL_FACE)
@@ -971,12 +1038,18 @@ class Renderer:
                      near: float = space.NEAR_PLANE) -> None:
         """Labels for the nearest objects (``objects`` is sorted nearest first), at most MAX_LABELS."""
         self.labels_drawn = 0
+        if not self._view.labels_visible:
+            return
         _set(self.label, "u_vp", space.gl_bytes(vp))
         _set(self.label, "u_viewport", (float(size[0]), float(size[1])))
+        show_all = self._view.show_all_names
         for obj in objects:
             if self.labels_drawn >= MAX_LABELS:
                 break
-            if obj.index == self._view.own_index or not draws_tag(obj.name):
+            if obj.index == self._view.own_index:
+                continue
+            name, chat = label_lines(obj.name, obj.nickname, obj.chat, show_all)
+            if not name and not chat:
                 continue
             pos = self._pose(obj)[0]
             _bs, _lift, half = self._box_geometry(obj)
@@ -988,15 +1061,11 @@ class Renderer:
             hit = space.project_point(vp, anchor, near)
             if hit is None or abs(hit[0]) > hit[2] * 1.5 or abs(hit[1]) > hit[2] * 1.5:
                 continue
-            name = (obj.nickname or obj.name)[:LABEL_NAME_CHARS]
-            if not name and not obj.chat:
-                continue
             y = 4.0
             if name:
                 color = tuple(obj.nick_color[:3]) if obj.nickname else (255, 255, 255)
                 y = self._draw_label(anchor, name, LABEL_TEXT_SIZE, color, y)
-            if obj.chat:
-                chat = obj.chat if len(obj.chat) <= CHAT_MAX_CHARS else obj.chat[:CHAT_MAX_CHARS - 1] + "..."
+            if chat:
                 self._draw_label(anchor, chat, CHAT_TEXT_SIZE, (255, 235, 120), y + 2.0)
 
     def _draw_label(self, anchor: Tuple[float, float, float], text: str, size: int, color: Sequence[int],

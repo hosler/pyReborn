@@ -70,3 +70,28 @@ NO_TAG_PREFIX = "G2DPlayer_"
 def draws_tag(object_name: str) -> bool:
     """False for an object that carries a 2D player (no name tag, no chat bubble over it)."""
     return not object_name.startswith(NO_TAG_PREFIX)
+
+
+#: A label over a static object is drawn only for explicit display text. The derived world's signs carry theirs in
+#: the object name behind this prefix; the real client draws no tag over a static object (lab notes, gap list 10).
+SIGN_PREFIX = "sign:"
+LABEL_NAME_CHARS = 64
+CHAT_MAX_CHARS = 90
+
+
+def label_lines(name: str, nickname: str, chat: str, show_all: bool) -> Tuple[str, str]:
+    """(name line, chat line) to draw over an object, "" for none.
+
+    Drawn: a nickname (a player), a chat line, a name that starts with ``Sign:`` (explicit display text).
+    A plain object name is drawn only when ``show_all`` is set (the debugging key). No tag over an object that
+    carries a 2D player (:func:`draws_tag`)."""
+    if not draws_tag(name):
+        return "", ""
+    if nickname:
+        line = nickname
+    elif name and (show_all or name[:len(SIGN_PREFIX)].lower() == SIGN_PREFIX):
+        line = name
+    else:
+        line = ""
+    text = chat if len(chat) <= CHAT_MAX_CHARS else chat[:CHAT_MAX_CHARS - 1] + "..."
+    return line[:LABEL_NAME_CHARS], text

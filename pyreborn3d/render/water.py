@@ -42,10 +42,19 @@ TEXTURE_METRES = 16.0      # own choice: one picture repeat per this many metres
 DEFAULT_ALPHA = 0.6        # own choice, when the opacity field is 0 or unusable
 MIN_ALPHA = 0.1
 TINT = (0.18, 0.38, 0.55)  # own choice: the flat colour while the picture is missing
-#: Clip-space depth bias toward the camera (fraction of w): the surface wins an exact tie with the terrain
-#: at the shoreline instead of fighting it. 1e-5 of NDC depth is about 2.5 cm of height at 45 m from the
-#: camera and grows with the square of the distance, in step with the depth buffer's own resolution.
-DEPTH_BIAS = 1.0e-5
+#: The surface is pulled toward the camera so it wins a tie with the terrain at the shoreline: WORLD_BIAS_M metres
+#: at any distance, plus STEP_BIAS in normalised depth (four steps of a 24-bit buffer) for the far field where
+#: one step is wider than that. A fixed depth fraction would grow with distance squared over the near plane
+#: (1e-5 was 1.1 m at 300 m with a 0.4 m near plane) and drown land that stands 25 cm above the water. 5 cm: a surface 1 cm under the ground
+#: still wins when it is seen 28 degrees below the horizon (the depth gap along the ray is the height gap over the sine of that angle).
+WORLD_BIAS_M = 0.05
+STEP_BIAS = 4.0 * 2.0 ** -23
+
+
+def bias_terms(near: float, far: float) -> Tuple[float, float]:
+    """(k, step) for the vertex shader's ``gl_Position.z -= k / w + step * w`` with these clip planes."""
+    near, far = float(near), max(float(far), float(near) * 1.0001)
+    return WORLD_BIAS_M * 2.0 * far * near / (far - near), STEP_BIAS
 
 
 @dataclass(frozen=True)
