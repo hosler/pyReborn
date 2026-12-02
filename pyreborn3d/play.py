@@ -10,14 +10,51 @@ controller stands down completely: it neither moves nor reports the own object; 
 scripts' committed camera pose and that pose (or what scripts wrote to a GameObject control object)
 is what goes to the link, at the same spacing as the built-in reports. When they stop driving, the
 controller takes over again from where the server has the object.
+
+The own object's position is predicted here and the server's word on it wins (pygserver corrects a
+refused step, a third-party server moves the object by script). Every position the server sends for
+it (:meth:`Session3D.take_own_states`) is checked at once, held keys or not:
+
+* within CORRECTION_HEIGHTS of the prediction: nothing to do;
+* else one of the positions this client reported, to float32 precision (the wire's), that was still our
+  newest report less than AGREE_WINDOW_S ago (a report stood for as long as nothing replaced it: standing
+  still and then walking off keeps the standing spot fresh), and no older than the last report a server
+  state already matched (copies come back in order): a late copy of our own report (a server that relays
+  the own object back, latency), nothing to do. A move back to a spot we left longer ago, or out of
+  order, is the server's;
+* else a correction: the walker is put there now (:meth:`Controller.correct`, the reports are not
+  replayed: the server does not say which it has seen) and, when it is a refused step (about one step
+  long for the link's round trip, :meth:`Controller.refused_step_limit`, and pulling the walker back
+  against its walk: :data:`pyreborn3d.controls.REFUSED_ANGLE`), the walk keeps
+  out of the refused direction until the input turns or stops (:meth:`Controller.refuse`), so a wall the
+  client did not predict stops the walker instead of a correction every packet. A push sideways or
+  forwards (a script) is taken without that.
+
+The contract with pygserver that makes the second rule safe: a correction is never a position the
+client reported. A refused step stops flush against the blocker or slides (a new position), and a
+step refused outright moves the mover 1 cm back (pygserver ``world3d.CORRECTION_NUDGE_M``).
+
+What the walker collides with is :attr:`Play.obstacles` (:mod:`pyreborn3d.collide`): the app feeds it
+the shapes its asset store loads. Whether the walk predicts walls at all is ``collision``:
+
+* ``auto`` (the default): like the 5.12 client, which has no client-side collision
+  (third-party/Graal_analysis/torque/3d-capability-board.tsv, T3D-074), until the server refuses a
+  step this session (a refused step as above; a push, a warp or a late copy is none); from then on the
+  walk predicts walls for the rest of the session;
+* ``on`` / ``off``: always / never.
+
+The correction rules above and the refusal latch hold in every mode, so against a server that never
+corrects, ``auto`` moves exactly as a client with no prediction.
 """
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from . import chat
+from .collide import Obstacles
 from .controls import ButtonEdges, Controller, InputState, MODE_FREE, Scale, ScaleLatch
 from .demo import DemoScript
 from .motion import MotionTracker
@@ -25,7 +62,7 @@ from .motion import MotionTracker
 Vec3 = Tuple[float, float, float]
 
 SCALE_REFRESH_S = 1.0
-RESEAT_DISTANCE = 1e-3        # a world position this far from the one we reported was set by the server
+RESEAT_DISTANCE = 1e-3        # a server state within this of a position we reported is that report coming back
 RESEAT_RELATIVE = 1e-6        # ... or this share of its largest coordinate (float32 round trip at large coordinates)
 SEND_INTERVAL_S = 0.032       # the link's own minimum spacing of data packets (link3d MIN_DATA_INTERVAL_S)
 SNAP_HEIGHTS = 16.0           # a glide longer than this many character heights is a teleport
@@ -37,6 +74,10 @@ MODE_SERVER_LOOK = "server-look"
 CAMERA_MODE_LOOK_AT_OWN = 1
 PITCH_LIMIT = math.radians(89.0)
 SCRIPT_GRACE_S = 0.5          # scripts keep the control this long after a step that produced no output
+CORRECTION_HEIGHTS = 0.03     # a server position farther than this (character heights) from ours is a correction
+AGREE_WINDOW_S = 0.75         # how late a copy of our own report may come back (round trip plus server pacing)
+COLLISION_MODES = ("auto", "on", "off")
+MAX_REPORTED = 256
 
 
 @dataclass
@@ -62,9 +103,17 @@ class Frame:
 
 
 class Play:
-    def __init__(self, session: Any, demo: Optional[DemoScript] = None) -> None:
+    def __init__(self, session: Any, demo: Optional[DemoScript] = None, obstacles: Optional[Obstacles] = None,
+                 collision: str = "auto") -> None:
+        if collision not in COLLISION_MODES:
+            raise ValueError("collision must be one of %s" % ", ".join(COLLISION_MODES))
         self.session = session
         self.demo = demo
+        self.collision = collision
+        #: The walk predicts walls (module docstring); ``auto`` turns it on at the first refused step.
+        self.predicting = collision == "on"
+        #: What the walker collides with; the app gives it the loaded shapes (``add_shape``).
+        self.obstacles = obstacles if obstacles is not None else Obstacles()
         self.input = InputState()
         self.log = chat.ChatLog()
         self.motion = MotionTracker()
@@ -86,6 +135,12 @@ class Play:
         self.script_edges = ButtonEdges()       # the pad's toggle button (F8): once per press (controls.script_input)
         self._last_out: Any = None              # the last script output, shown through a failed step's grace
         self._last_out_at = -1e9
+        self._control_index = -1
+        #: (time, position) of each own position reported, newest last (module docstring).
+        self._reported: Deque[Tuple[float, Vec3]] = deque(maxlen=MAX_REPORTED)
+        self._agreed_at = -1e9                  # time of the newest report a server state matched
+        self.corrections = 0                    # server states taken as corrections
+        self.agreements = 0                     # late server states that matched a report
 
     # -- chat ----------------------------------------------------------------
 
@@ -156,15 +211,25 @@ class Play:
             is_camera = world.control_class == "Camera"
             self.controller = Controller(self.scale, own.position, yaw=0.0, own_is_camera=is_camera)
             self.controller.place(own.position, camera=is_camera)
+            self.controller.obstacles = self.obstacles
+            self.controller.predict = self.predicting
             self.sent = own.position
+            self._control_index = world.control_index
+            self.session.take_own_states()          # what came before the controller is in own.position
             if self.demo is not None and not self.demo.through_scripts:
                 self.demo_started = now
         ctl = self.controller
         is_camera = world.control_class == "Camera"
-        if self.sent is None or math.dist(own.position, self.sent) > self._reseat_tolerance(self.sent):
-            ctl.place(own.position, camera=is_camera)       # the server moved us: take its position
-            self.sent = own.position
-            self._send_pending = False
+        if world.control_index != self._control_index or self.sent is None:
+            ctl.place(own.position, camera=is_camera)       # a new control object: start where it is
+            self._seated(own.position)
+            self._control_index = world.control_index
+            self.session.take_own_states()
+        for state in self.session.take_own_states():
+            self._server_state(state, now, ctl, is_camera)
+        ctl.predict = self.predicting
+        if self.predicting:
+            self.obstacles.refresh(world, ctl.position, self.scale.height)
         if self.demo is not None and self.demo_started is not None:
             line = self.demo.drive(self.input, now - self.demo_started)
             if line:
@@ -177,6 +242,7 @@ class Play:
             elif now - self._sent_at >= SEND_INTERVAL_S:
                 self.session.set_own_transform(pose.position, pose.yaw)
                 self.sent, self._sent_yaw, self._sent_at = pose.position, pose.yaw, now
+                self._reported.append((now, pose.position))
                 self._send_pending = False
         frame.controlled = True
         frame.eye, frame.yaw, frame.pitch = pose.eye, pose.eye_yaw, pose.eye_pitch
@@ -238,6 +304,12 @@ class Play:
             if sent is not None:
                 self._script_sent_version = version
                 self.sent, self._sent_yaw, self._sent_at = sent[0], None, now
+                self._reported.append((now, sent[0]))
+        for state in self.session.take_own_states():
+            if self._agrees(state, self.sent, now):
+                continue
+            self.sent = state                    # the server moved it: the controller resumes there
+            self._seated(state)
         if self.controller is not None and self.sent is not None:
             # When scripts let go, the controller starts where the object now is (no snap back).
             self.controller.place(self.sent, camera=world.control_class == "Camera")
@@ -248,6 +320,48 @@ class Play:
     @staticmethod
     def _reseat_tolerance(at: Vec3) -> float:
         return max(RESEAT_DISTANCE, RESEAT_RELATIVE * max(abs(c) for c in at))
+
+    def _tolerance(self, at: Vec3) -> float:
+        height = self.scale.height if self.scale is not None else 1.0
+        return max(CORRECTION_HEIGHTS * height, self._reseat_tolerance(at))
+
+    def _agrees(self, state: Vec3, predicted: Optional[Vec3], now: float) -> bool:
+        """True when a server state for the own object is the prediction, or a recent report (module docstring)."""
+        if predicted is not None and math.dist(state, predicted) <= self._tolerance(state):
+            return True
+        exact = self._reseat_tolerance(state)
+        newer_at = now                          # when the report was superseded (now: it is still the newest)
+        for at, pos in reversed(self._reported):
+            if now - newer_at > AGREE_WINDOW_S or at < self._agreed_at:
+                break
+            if math.dist(state, pos) <= exact:
+                self._agreed_at = at
+                self.agreements += 1
+                return True
+            newer_at = at
+        return False
+
+    def _server_state(self, state: Vec3, now: float, ctl: Controller, is_camera: bool) -> None:
+        predicted = ctl.position
+        if self._agrees(state, predicted, now):
+            return
+        self.corrections += 1
+        over = (predicted[0] - state[0], predicted[1] - state[1])
+        round_trip = getattr(self.session, "round_trip", None)
+        if math.hypot(*over) > ctl.refused_step_limit(round_trip):
+            ctl.place(state, camera=is_camera)            # a server move (knockback, script, warp), not a wall
+        else:
+            ctl.correct(state)
+            if ctl.refuse(over, round_trip) and self.collision == "auto":
+                self.predicting = ctl.predict = True    # the server stops us at walls: predict them from now on
+        self._seated(state)
+
+    def _seated(self, position: Vec3) -> None:
+        """The server put the own object at ``position``: that is what it holds, nothing is pending."""
+        self.sent = position
+        self._send_pending = False
+        self._reported.clear()
+        self._agreed_at = -1e9
 
     def _glide(self, world: Any, now: float, skip: int) -> Dict[int, Tuple[Vec3, float]]:
         out: Dict[int, Tuple[Vec3, float]] = {}

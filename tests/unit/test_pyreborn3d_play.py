@@ -485,10 +485,20 @@ class FakeSession:
         self.world.objects[1] = self.world.control_object
         self.finished = False
         self.reports, self.said, self.cleared = [], [], 0
+        self.own_states = []
 
     def set_own_transform(self, position, yaw):
         self.world.control_object.position = position
         self.reports.append((position, yaw))
+
+    def server_move(self, position):
+        """The server sent a position for the own object (what Session3D.step records)."""
+        self.world.control_object.position = position
+        self.own_states.append(position)
+
+    def take_own_states(self):
+        out, self.own_states = self.own_states, []
+        return out
 
     def say(self, text):
         line = chat.compose_line(text)
@@ -509,7 +519,7 @@ def test_play_reports_moves_and_reseats_on_server_move():
     for k in range(20):
         p.tick(0.02, 0.02 * (k + 1))
     assert s.reports and s.reports[-1][0][1] > 0
-    s.world.control_object.position = (500.0, 500.0, 5.0)       # the server moved us
+    s.server_move((500.0, 500.0, 5.0))                          # the server moved us
     p.input.set_move(forward=0.0)
     p.tick(0.02, 1.0)
     assert p.controller.position[:2] == (500.0, 500.0)
@@ -586,7 +596,7 @@ def test_play_does_not_send_the_old_position_after_a_server_move():
             p.tick(0.02, 0.1 * (k + 1))
         p.input.set_move(forward=0.0)
         n = len(s.reports)
-        s.world.control_object.position = (500.0, 500.0, 5.0)    # the server moved us
+        s.server_move((500.0, 500.0, 5.0))                       # the server moved us
         for k in range(5):
             p.tick(0.02, 2.0 + 0.1 * k)
         assert len(s.reports) == n, cls
@@ -703,16 +713,13 @@ def test_play_does_not_reseat_on_a_float32_echo_at_large_coordinates():
     s.world.control_object.position = (9000.123456789, 9000.0, 5.0)
     p = play.Play(s)
     p.tick(0.02, 0.0)
-    seated = []
-    real_place = p.controller.place
-    p.controller.place = lambda *a, **k: (seated.append(a), real_place(*a, **k))[1]
     f32 = lambda v: struct.unpack("<f", struct.pack("<f", v))[0]      # noqa: E731
-    s.world.control_object.position = tuple(f32(c) for c in (9000.123456789, 9000.0, 5.0))
+    s.server_move(tuple(f32(c) for c in (9000.123456789, 9000.0, 5.0)))
     p.tick(0.02, 0.1)
-    assert seated == []                                          # the echo of our own float32 position
-    s.world.control_object.position = (9100.0, 9000.0, 5.0)      # a real server move still re-seats
+    assert p.corrections == 0                                    # the echo of our own float32 position
+    s.server_move((9100.0, 9000.0, 5.0))                         # a real server move still re-seats
     p.tick(0.02, 0.2)
-    assert len(seated) == 1
+    assert p.corrections == 1 and p.controller.position[:2] == (9100.0, 9000.0)
 
 
 def test_play_does_not_resend_an_identical_position():

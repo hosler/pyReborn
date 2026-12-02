@@ -261,6 +261,9 @@ class FakeSession:
     def clear_chat(self):
         pass
 
+    def take_own_states(self):
+        return []
+
 
 def _out(version, drives=True, position=(1.0, 2.0, 3.0)):
     cam = CameraPose(position=position, pitch=0.2, yaw=0.5, mode="free", version=version)

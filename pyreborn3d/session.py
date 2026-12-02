@@ -48,6 +48,7 @@ MAX_ASSET_NAMES = 512
 #: A request that nothing answered for this long stops counting as on the wire.
 ASSET_TIMEOUT_S = 20.0
 PACKET_SERVERLIST_CONNECTED = 190
+MAX_OWN_STATES = 64
 
 
 _usable_asset_name = usable_asset_name
@@ -128,6 +129,9 @@ class Session3D:
         self._reported_fov: Optional[int] = None    # the field of view last given to the link
         self._flag_removers: List[Callable[[], None]] = []
         self._shape_version = -1
+        #: Positions the server gave the own control object, oldest first, since the last
+        #: :meth:`take_own_states` (bounded): what the play loop checks its prediction against.
+        self._own_states: Deque[Vec3] = deque(maxlen=MAX_OWN_STATES)
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -217,6 +221,11 @@ class Session3D:
     # -- the loop -------------------------------------------------------------
 
     @property
+    def round_trip(self) -> Optional[float]:
+        """The link's measured round trip in seconds (:class:`pyreborn3d.transport.RoundTrip`), None before one."""
+        return None if self.transport is None else self.transport.round_trip.value
+
+    @property
     def link_state(self) -> Optional[LinkState]:
         return None if self.link is None else self.link.state
 
@@ -246,6 +255,10 @@ class Session3D:
             if self.scripts is not None and isinstance(ev, TextChannelMessage):
                 self._feed_scripts(ev)                  # untrimmed, before the world trims it
             self.world.apply(ev)
+            if isinstance(ev, (GhostCreated, GhostUpdated)) and ev.index == self.world.control_index:
+                own = self.world.control_object
+                if own is not None:
+                    self._own_states.append(own.position)
             self._note_event(ev)
         self._apply_terrain_cache()
         self._pump_assets()
@@ -432,6 +445,12 @@ class Session3D:
         return pos, tuple(axis), float(angle)  # type: ignore[return-value]
 
     # -- moving ---------------------------------------------------------------
+
+    def take_own_states(self) -> List[Vec3]:
+        """The positions the server sent for the own control object since the last call, oldest first."""
+        out = list(self._own_states)
+        self._own_states.clear()
+        return out
 
     def move_to(self, position: Vec3) -> None:
         """Move the client's own control object; sent in the link's next data packet."""

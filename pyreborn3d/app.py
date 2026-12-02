@@ -152,6 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="offscreen demo: save a PNG every N frames into --screenshot-dir")
     p.add_argument("--screenshot-dir", metavar="DIR", help="where --screenshot-every writes (must exist)")
     p.add_argument("--no-scripts", action="store_true", help="do not run the scripts the server sends")
+    p.add_argument("--collision", choices=("auto", "on", "off"), default="auto",
+                   help="predict walls: auto (like the 5.12 client, none, until the server refuses a step), on, off")
     p.add_argument("--server-shaders", action="store_true",
                    help="draw objects with the GLSL shaders server scripts assign (translated and validated "
                         "first, then compiled by your GPU driver); off by default")
@@ -183,6 +185,19 @@ def attach_textures(renderer, session: Session3D) -> None:
     renderer.gpu.refused_textures = session.textures_refused
     if renderer.gpu.store is not None:
         session.file_listener = renderer.gpu.store.file_arrived
+
+
+def attach_obstacles(renderer, play: Play) -> None:
+    """The walker collides with the shapes the renderer draws: an obstacle's shape is asked for through the
+    renderer's asset store (the same request a drawn object makes) and its bounds are used once it is there."""
+    gpu = renderer.gpu
+    obstacles = play.obstacles
+
+    def want(key: str) -> None:
+        shape = gpu.shape(key)
+        if shape is not None:
+            obstacles.add_bounds(key, shape.bounds)
+    obstacles.want = want
 
 
 class SettleWatch:
@@ -487,7 +502,9 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
         while time.monotonic() < until and not session.assets_idle and not session.finished:
             session.step()
             time.sleep(0.01)
-        play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None)
+        play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None,
+                    collision=getattr(args, "collision", "auto"))
+        attach_obstacles(renderer, play)
         fixed = bool(args.camera) and (not args.demo or args.demo == "gui-click")   # gui-click stands still
         pad_offset = (0.0, 0.0)
         script_fit_at = -1e9
@@ -787,7 +804,9 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
     attach_textures(renderer, session)
     camera = _make_camera(args)
     guard, auto = FrameGuard(), AutoView(place=not args.camera)
-    play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None)
+    play = Play(session, DemoScript(args.demo, args.demo_seconds) if args.demo else None,
+                collision=getattr(args, "collision", "auto"))
+    attach_obstacles(renderer, play)
     inp = play.input
     pad = None if args.no_gamepad or args.demo else GamepadSelector.for_glfw(glfw)
     pad_map = GamepadMapper(invert_y=args.gamepad_invert_y)

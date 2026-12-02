@@ -173,6 +173,9 @@ class _Session:
     def clear_chat(self):
         pass
 
+    def take_own_states(self):
+        return []
+
 
 def _out(version=1, drives=True, ov=None, pitch=0.2, yaw=0.5):
     cam = CameraPose(position=(1.0, 2.0, 3.0), pitch=pitch, yaw=yaw, mode="free", version=version)

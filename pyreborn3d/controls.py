@@ -6,11 +6,15 @@ window.
 
 What the notes say, and what is chosen where they are silent:
 
-* Who owns the position: the client. It holds and reports its own control-object position every packet; the
-  server overrides it only by an explicit move after which the client ignores its own reports for about two
-  seconds (third-party/Graal_analysis/torque/3d-state-authority-420r6-2026-11-25.md, "What the client trusts
-  from itself"). So :class:`Controller` is authoritative for the own object and the app re-seats it
-  (:meth:`Controller.place`) when the world reports a position we did not send.
+* Who owns the position: the client predicts it and the server's word wins. It holds and reports its own
+  control-object position every packet; the real client yields only to an explicit server move, after
+  which it ignores its own reports for about two seconds
+  (third-party/Graal_analysis/torque/3d-state-authority-420r6-2026-11-25.md, "What the client trusts
+  from itself"). Here every server state that is not our own report coming back is taken at once
+  (:mod:`pyreborn3d.play`): a short one as a refused step (:meth:`Controller.correct`, then
+  :meth:`Controller.refuse` keeps the walk out of that direction), a long one as a move
+  (:meth:`Controller.place`). The walk itself collides with the scene (:mod:`pyreborn3d.collide`), so
+  a wall rarely needs the server.
 * Camera modes: the 5.12 client has no first-person toggle and no camera functions; the camera is driven by
   the server through the ``Camera`` ghost, and a ``Camera`` as control object is simply the eye
   (third-party/Graal_analysis/torque/3d-formats-renderer-camera-by-build.md, "Camera classes"; live-512-third-
@@ -38,6 +42,7 @@ from dataclasses import dataclass
 from typing import Any, FrozenSet, Iterable, NamedTuple, Optional, Sequence, Tuple
 
 from .chat import ChatEntry
+from .collide import BODY_HALF_HEIGHTS, cliff_under, slide
 
 Vec3 = Tuple[float, float, float]
 
@@ -82,6 +87,19 @@ MIN_EXTENT = 1.0
 MAX_EXTENT = MAX_CHARACTER_HEIGHT / HEIGHT_PER_EXTENT     # beyond this the height cap applies anyway
 MIN_PULL_IN = 0.15            # the camera never comes closer to the head than this share of its distance
 EDGE_MARGIN = 0.01            # squares kept inside the terrain edge
+#: After the server refused a step (:meth:`Controller.refuse`), the walk keeps out of the refused direction
+#: until the input turns more than LATCH_TURN away from what it was, stops, or the walker has gone
+#: LATCH_RELEASE_HEIGHTS from where it was put.
+LATCH_TURN = math.radians(30.0)
+LATCH_RELEASE_HEIGHTS = 2.0
+#: A refused step is about one step long: the walk's speed times (the link's round trip + REFUSED_SLACK_S), or
+#: REFUSED_STEP_M without a round-trip figure (live back-steps were 0.17 to 0.48 m). A longer correction is a
+#: server move (a knockback, a script, a warp): no latch (:meth:`Controller.refused_step_limit`).
+REFUSED_SLACK_S = 0.1
+REFUSED_STEP_M = 0.75
+#: A correction is a refused step only when it pulls the walker back against its walk: the prediction minus the
+#: corrected position within this angle of the walk direction. A push sideways or forwards is something else.
+REFUSED_ANGLE = math.radians(60.0)
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -389,6 +407,16 @@ class Controller:
         self.speed_scale = 1.0
         self.last_solid_z = self.position[2]
         self.ground = NONE
+        #: What the walk collides with (:class:`pyreborn3d.collide.Obstacles`), None for nothing.
+        self.obstacles: Any = None
+        #: Predict the server's walls (obstacles, cliff squares, the axis-separated slide). False: only a rise too
+        #: steep for one step stops the walk, as before any prediction (the play loop decides, ``Play(collision)``).
+        self.predict = True
+        self._intent: Tuple[float, float] = (0.0, 0.0)       # this tick's walk direction, unit or zero
+        self._refused: Optional[Tuple[float, float]] = None   # unit direction the server refused
+        self._refused_intent: Tuple[float, float] = (0.0, 0.0)
+        self._refused_at: Vec3 = self.position
+        self._speed = scale.walk_speed                       # how fast the last walk step went for
 
     # -- setup ---------------------------------------------------------------
 
@@ -414,6 +442,39 @@ class Controller:
         self.vz = 0.0
         self.grounded = False
         self.last_solid_z = self.position[2]
+
+    def correct(self, position: Any) -> None:
+        """The server put the walker at ``position`` while it walks (a refused step): take it at once, keeping
+        the fall state and the camera's glide, so a short correction is not a jolt."""
+        self.position = tuple(_num(c, self.position[i]) for i, c in enumerate(position))  # type: ignore[assignment]
+        if self.own_is_camera:
+            self.fly_position = self.position
+
+    def refused_step_limit(self, round_trip: Optional[float] = None) -> float:
+        """The longest correction that is a refused step (REFUSED_SLACK_S, REFUSED_STEP_M)."""
+        if round_trip is None or not math.isfinite(round_trip) or round_trip < 0:
+            return REFUSED_STEP_M
+        return self._speed * (round_trip + REFUSED_SLACK_S)
+
+    def refuse(self, direction: Any, round_trip: Optional[float] = None) -> bool:
+        """The server refused the walk toward ``direction`` (x, y; the prediction minus the corrected position):
+        keep out of it while the input stays the same (LATCH_TURN). False when the direction is unusable, the
+        correction is longer than a step (:meth:`refused_step_limit`), or it does not pull back against the walk
+        (REFUSED_ANGLE): then it was no refused step."""
+        dx, dy = _num(direction[0]), _num(direction[1])
+        n = math.hypot(dx, dy)
+        if (n < 1e-9 or n > self.refused_step_limit(round_trip) or self._intent == (0.0, 0.0)
+                or (dx * self._intent[0] + dy * self._intent[1]) / n < math.cos(REFUSED_ANGLE)):
+            self._refused = None
+            return False
+        self._refused = (dx / n, dy / n)
+        self._refused_intent = self._intent
+        self._refused_at = self.position
+        return True
+
+    @property
+    def refused(self) -> Optional[Tuple[float, float]]:
+        return self._refused
 
     def seat_view(self, yaw: float, pitch: float) -> None:
         """Take over a view the scripts had: ``yaw`` and ``pitch`` in the camera's sense (positive pitch looks
@@ -555,6 +616,46 @@ class Controller:
         step = FACING_TURN_RATE * dt
         self.facing = (self.facing + max(-step, min(step, gap))) % math.tau
 
+    def _keep_out(self, vx: float, vy: float) -> Tuple[float, float]:
+        """The walk direction without its part into a refused direction (:meth:`refuse`); the latch lets go
+        when the input stops or turns, or the walker has moved on."""
+        n = math.hypot(vx, vy)
+        self._intent = (vx / n, vy / n) if n > 1e-9 else (0.0, 0.0)
+        d = self._refused
+        if d is None:
+            return vx, vy
+        ix, iy = self._intent
+        rx, ry = self._refused_intent
+        if (n <= 1e-9 or ix * rx + iy * ry < math.cos(LATCH_TURN)
+                or math.dist(self.position[:2], self._refused_at[:2]) > LATCH_RELEASE_HEIGHTS * self.scale.height):
+            self._refused = None
+            return vx, vy
+        into = vx * d[0] + vy * d[1]
+        return (vx - into * d[0], vy - into * d[1]) if into > 0 else (vx, vy)
+
+    def _collide(self, x: float, y: float, z: float, nx: float, ny: float, terrain: Any) -> Tuple[float, float]:
+        """Where the step from (x, y) to (nx, ny) stops: the obstacles and the terrain's cliff squares, slid along
+        axis by axis (:func:`pyreborn3d.collide.slide`); then a rise too steep to climb in one step stops it."""
+        sc = self.scale
+        obstacles = self.obstacles
+        half = BODY_HALF_HEIGHTS * sc.height
+        terrain_on = sample_terrain(terrain, x, y).status != NONE
+
+        def free(px: float, py: float) -> bool:
+            if obstacles is not None and obstacles.blocked(px, py):
+                return False
+            if terrain_on and cliff_under(terrain, px, py, half):
+                return False
+            if self.grounded:
+                h = sample_terrain(terrain, px, py)
+                if h.status == OK and h.height - z > sc.step_up:
+                    return False                    # a wall: the rise is too steep to climb
+            return True
+
+        if not free(x, y):
+            return nx, ny               # already inside: the server places a blocked mover, not the prediction
+        return slide((x, y), (nx, ny), free, max(half, 1e-3))
+
     def _fly(self, dt: float, fwd: float, strafe: float, vert: float, boost: bool) -> None:
         speed = self.scale.fly_speed * self.speed_scale * (BOOST_FACTOR if boost else 1.0) * dt
         cp = math.cos(self.pitch)
@@ -573,11 +674,15 @@ class Controller:
         n = math.hypot(vx, vy)
         if n > 1.0:
             vx, vy = vx / n, vy / n
+        vx, vy = self._keep_out(vx, vy)
         speed = sc.run_speed if run else sc.walk_speed
+        self._speed = speed
         nx, ny = x + vx * speed * dt, y + vy * speed * dt
         bounds = terrain_bounds(terrain)
         if bounds is not None and bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]:
             nx, ny = min(max(nx, bounds[0]), bounds[2]), min(max(ny, bounds[1]), bounds[3])
+        if (nx, ny) != (x, y) and self.predict:
+            nx, ny = self._collide(x, y, z, nx, ny, terrain)
         here = sample_terrain(terrain, nx, ny)
         if here.status == OK and (nx, ny) != (x, y) and self.grounded and here.height - z > sc.step_up:
             nx, ny = x, y                           # a wall: the rise is too steep to climb
