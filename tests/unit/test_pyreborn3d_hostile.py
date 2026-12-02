@@ -194,9 +194,9 @@ def test_frame_guard_logs_once_and_keeps_going():
 
 
 def test_hud_shows_why_the_session_finished():
+    pytest.importorskip("numpy")
     from pyreborn3d.app import hud_lines
     from pyreborn3d.render import space
-    np = pytest.importorskip("numpy")  # noqa: F841
     s = Session3D("127.0.0.1", 1, udp_only=True)
     s.open()
     try:
@@ -280,10 +280,10 @@ def _egl():
 
 
 def test_render_survives_4096_unique_hostile_objects_within_budget():
+    ctx = _egl()
     from pyreborn3d.render import space
     from pyreborn3d.render.renderer import MAX_LABELS, MAX_OBJECTS, OffscreenTarget, Renderer
     from pyreborn3d.world import WorldObject
-    ctx = _egl()
     w = World()
     for i in range(4096):
         w.objects[i] = WorldObject(i, "GameObject", name="obj%d" % i, nickname="nick%d" % i,
@@ -310,8 +310,8 @@ def test_render_survives_4096_unique_hostile_objects_within_budget():
 
 
 def test_terrain_resend_flood_rebuilds_a_few_chunks_per_frame():
-    from pyreborn3d.render.renderer import MAX_CHUNK_REBUILDS, Renderer
     ctx = _egl()
+    from pyreborn3d.render.renderer import MAX_CHUNK_REBUILDS, Renderer
     w = World()
     w.terrain.square_size = 8
     for cy in range(16):
