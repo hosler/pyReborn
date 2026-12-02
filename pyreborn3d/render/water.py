@@ -43,7 +43,7 @@ DEFAULT_ALPHA = 0.6        # own choice, when the opacity field is 0 or unusable
 MIN_ALPHA = 0.1
 TINT = (0.18, 0.38, 0.55)  # own choice: the flat colour while the picture is missing
 #: The surface is pulled toward the camera so it wins a tie with the terrain at the shoreline: WORLD_BIAS_M metres
-#: at any distance, plus STEP_BIAS in normalised depth (four steps of a 24-bit buffer) for the far field where
+#: along the ray to the eye, at any distance, plus STEP_BIAS in normalised depth (four steps of a 24-bit buffer) for the far field where
 #: one step is wider than that. A fixed depth fraction would grow with distance squared over the near plane
 #: (1e-5 was 1.1 m at 300 m with a 0.4 m near plane) and drown land that stands 25 cm above the water. 5 cm: a surface 1 cm under the ground
 #: still wins when it is seen 28 degrees below the horizon (the depth gap along the ray is the height gap over the sine of that angle).
@@ -52,9 +52,11 @@ STEP_BIAS = 4.0 * 2.0 ** -23
 
 
 def bias_terms(near: float, far: float) -> Tuple[float, float]:
-    """(k, step) for the vertex shader's ``gl_Position.z -= k / w + step * w`` with these clip planes."""
-    near, far = float(near), max(float(far), float(near) * 1.0001)
-    return WORLD_BIAS_M * 2.0 * far * near / (far - near), STEP_BIAS
+    """(metres, step) for the vertex shader: each vertex moves ``metres`` along its ray to the eye (it keeps its
+    screen position, and the move interpolates linearly), then ``gl_Position.z -= step * w``. The clip planes do
+    not enter: the earlier form added ``k / w`` to clip z per vertex, which is a huge pull at a vertex a few metres
+    from the eye (the sea mesh has 16 m cells), and the triangle inherited it over the ground nearby."""
+    return WORLD_BIAS_M, STEP_BIAS
 
 
 @dataclass(frozen=True)

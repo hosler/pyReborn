@@ -156,7 +156,8 @@ void main() {
 """
 _WATER_VERT = """
 #version 330
-uniform mat4 u_vp; uniform float u_time; uniform float u_wave; uniform float u_bias_k; uniform float u_bias_step;
+uniform mat4 u_vp; uniform float u_time; uniform float u_wave; uniform float u_bias_m; uniform float u_bias_step;
+uniform vec3 u_cam;
 in vec3 in_pos;
 out vec3 v_world;
 void main() {
@@ -164,8 +165,14 @@ void main() {
     float h = 0.25 * u_wave * (sin(0.983 * u_time + 0.050 * in_pos.x) + sin(0.983 * u_time + 0.050 * in_pos.y));
     vec3 p = vec3(in_pos.xy, in_pos.z + h);
     v_world = p;
-    gl_Position = u_vp * vec4(p, 1.0);
-    gl_Position.z -= u_bias_k / gl_Position.w + u_bias_step * gl_Position.w;   // metres + depth steps
+    // The pull toward the camera is a move of the vertex along its own ray to the eye, so it stays on the
+    // screen position and interpolates linearly over a triangle (a bias added to clip z per vertex does not:
+    // a vertex near the eye carries a huge one and the whole triangle inherits it).
+    vec3 to_eye = u_cam - p;
+    float len = length(to_eye);
+    vec3 q = len > 1e-4 ? p + to_eye * (min(u_bias_m, len) / len) : p;
+    gl_Position = u_vp * vec4(q, 1.0);
+    gl_Position.z -= u_bias_step * gl_Position.w;   // depth steps (the far field, where one step is wider than the metres)
 }
 """
 _WATER_FRAG = """
@@ -723,7 +730,7 @@ class Renderer:
         """Water blocks: translucent surfaces after every opaque pass (terrain, shapes, shadows), before labels
         and overlays. Depth-tested but not depth-writing, so terrain and objects below show through and a later
         surface is not hidden by an earlier one; blocks are drawn far to near. The surface is biased toward the
-        camera (water.bias_terms: centimetres, not a depth fraction) so it wins a tie with the terrain at the shoreline."""
+        camera (water.bias_terms: centimetres along the ray to the eye, not a depth fraction) so it wins a tie with the terrain at the shoreline."""
         surfs = water_mod.surfaces(getattr(world, "water", None) or {})
         self.water_drawn = 0
         live = {s.index for s in surfs}
@@ -739,8 +746,8 @@ class Renderer:
             if name in ("u_cam", "u_fog_color", "u_fog_range"):
                 _set(prog, name, val)
         _set(prog, "u_vp", space.gl_bytes(vp))
-        bias_k, bias_step = water_mod.bias_terms(near, far)
-        _set(prog, "u_bias_k", bias_k)
+        bias_m, bias_step = water_mod.bias_terms(near, far)
+        _set(prog, "u_bias_m", bias_m)
         _set(prog, "u_bias_step", bias_step)
         _set(prog, "u_repeat", water_mod.TEXTURE_METRES)
         _set(prog, "u_time", float(self.water_clock() % water_mod.WAVE_PERIOD))

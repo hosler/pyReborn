@@ -37,13 +37,20 @@ def test_near_plane_never_passes_a_close_object_or_a_non_finite_input():
 
 
 def test_water_bias_is_in_metres_not_a_fixed_depth_fraction():
-    near, far = 12.0, 5000.0
-    k, step = water.bias_terms(near, far)
-    # shift of the surface toward the camera, in metres, at distance d: k / w turned back into a depth change
-    for d in (50.0, 300.0, 1200.0):
-        ndc_per_metre = 2.0 * far * near / ((far - near) * d * d)
-        metres = (k / d + step * d) / d / ndc_per_metre
-        assert 0.045 <= metres <= 0.1, (d, metres)
+    # metres along the ray to the eye, whatever the clip planes: a vertex moved by m along its ray changes the
+    # view depth by about m, so the 5 cm shows at every distance
+    for near, far in ((0.4, 5000.0), (12.0, 5000.0), (16.0, 5000.0)):
+        metres, step = water.bias_terms(near, far)
+        assert 0.045 <= metres <= 0.1
+        assert step == water.STEP_BIAS
+
+
+def test_water_bias_is_applied_by_moving_the_vertex_not_by_a_per_vertex_clip_z_term():
+    """A term added to clip z per vertex (k / w) explodes at a vertex a few metres from the eye and the triangle
+    inherits it: the sea mesh (16 m cells) then showed through the ground around a walking player."""
+    from pyreborn3d.render import renderer
+    assert "u_bias_k" not in renderer._WATER_VERT
+    assert "u_bias_m" in renderer._WATER_VERT and "u_cam" in renderer._WATER_VERT
 
 
 # -- offscreen: a derived-like island at height ----------------------------------------------------------------------
@@ -133,3 +140,26 @@ def test_a_box_at_ground_level_still_draws_near_the_camera():
 def _restore(world):
     from pyreborn3d.world import WorldObject
     world.objects[1] = WorldObject(1, "GameObject", name="Near", position=(0.0, -90.0, 0.0), scale=(1.0, 1.0, 1.0))
+
+
+#: (x, y, height, yaw, pitch in degrees): poses where the per-vertex clip-z bias showed the sea over the ground
+_WALKING_POSES = [(-14.0, -2.0, 3.0, 3.5, -20), (-14.0, 13.0, 3.0, 3.5, -35), (2.5, -2.0, 3.0, 3.5, -20),
+                  (14.5, 5.0, 6.0, 0.3, -35), (-6.0, -2.0, 6.0, 3.5, -35), (14.5, -2.0, 3.0, 5.0, -20),
+                  (-6.0, -2.0, 3.0, 0.3, -20), (2.5, 13.0, 3.0, 3.5, -35), (-14.0, 13.0, 6.0, 3.5, -20),
+                  (8.0, 5.0, 10.0, 0.3, -35)]
+
+
+@pytest.mark.parametrize("pose", _WALKING_POSES)
+def test_follow_height_camera_on_land_never_shows_the_sea_through_the_ground(pose):
+    """The player walking on the island with the follow camera (a few metres up, pitched down): grid vertices of
+    the sea mesh (16 m cells) are within a few metres of the eye and the ground is 0.25 m above the surface. The
+    lower half of the view looks at ground only (the sea is far past it): no water pixel there."""
+    world, _radius = _island()
+    size = (320, 200)
+    x, y, height, yaw, pitch = pose
+    for ctx in _devices():
+        cam = space.Camera(position=(x, y, height), yaw=yaw, pitch=math.radians(pitch))
+        wet = _render(ctx, world, cam, size)
+        dry = _render(ctx, world, cam, size, show_water=False)
+        lower = (np.abs(wet - dry).sum(axis=2) > 12)[size[1] // 2:]
+        assert lower.sum() == 0, int(lower.sum())
