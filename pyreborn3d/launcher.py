@@ -23,7 +23,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import launcher_prefs
-from .launcher_prefs import LauncherPrefs, Recent
+from .launcher_prefs import LauncherPrefs, Recent, resolve_server_shaders
 from .sanitize import NAME_MAX, clean_text
 
 MAX_SERVERS = 200
@@ -51,8 +51,11 @@ KEYBOARD_BINDINGS: Dict[str, str] = {
 }
 
 #: Gamepad button (glfw standard layout index) to launcher key: D-pad, Cross select, Circle back, Triangle show
-#: or hide the servers this client cannot join, Square refresh.
-PAD_BINDINGS: Dict[int, str] = {11: UP, 12: RIGHT, 13: DOWN, 14: LEFT, 0: SELECT, 1: BACK, 3: SHOW_ALL, 2: REFRESH}
+#: or hide the servers this client cannot join, Square refresh, right bumper the selected server's shaders choice
+#: (a button: one press, one key, never repeated, unlike the D-pad and stick).
+TOGGLE_SHADERS = "toggle_shaders"
+PAD_BINDINGS: Dict[int, str] = {11: UP, 12: RIGHT, 13: DOWN, 14: LEFT, 0: SELECT, 1: BACK, 3: SHOW_ALL, 2: REFRESH,
+                                5: TOGGLE_SHADERS}
 PAD_STICK_AXES = (0, 1)           # the left stick
 STICK_PRESS = 0.55
 STICK_RELEASE = 0.35
@@ -374,7 +377,7 @@ def _printable(c: str) -> bool:
 class Launcher:
     def __init__(self, prefs: Optional[LauncherPrefs] = None, account: str = "", password: str = "", *,
                  local_host: str = LOCAL_HOST, local_port: int = LOCAL_PORT, local_udp_only: bool = False,
-                 list_server: str = "", fetch_list: bool = True) -> None:
+                 list_server: str = "", fetch_list: bool = True, shaders_cli: Optional[bool] = None) -> None:
         self.prefs = prefs or LauncherPrefs()
         self.account, self.password = account, password
         self.local = (local_host, local_port)
@@ -384,7 +387,7 @@ class Launcher:
         self.servers: List[ServerRow] = []
         self.list_status = "not fetched"
         self.show_all = False
-        self.shaders = False             # per connection: back to off after every connection
+        self.shaders_cli = shaders_cli   # --server-shaders / --no-server-shaders: wins over the stored choice
         self.mode = Mode.LIST
         self.index = 0
         self.note = ""
@@ -424,6 +427,19 @@ class Launcher:
         self._recount()
         self.index = min(self.index, max(len(self._selectable()) - 1, 0))
 
+    def shader_on(self, host: str, port: int) -> bool:
+        """Command line, then the stored choice for this address, then off."""
+        return resolve_server_shaders(self.shaders_cli, self.prefs, host, port)
+
+    def _address_of(self, kind: str, payload: Any) -> Optional[Tuple[str, int]]:
+        if kind == "local":
+            return self.local
+        if kind == "direct":
+            return self.prefs.direct_host, self.prefs.direct_port
+        if kind in ("recent", "server"):
+            return payload.host, payload.port
+        return None
+
     def _recount(self) -> None:
         hidden = sum(1 for r in self.servers if not r.is_3d)
         shown = len(self.servers) - hidden
@@ -436,24 +452,29 @@ class Launcher:
 
     # -- the list -----------------------------------------------------------------------------------------------
 
+    def _shader_tag(self, host: str, port: int) -> str:
+        return "  shaders ON" if self.shader_on(host, port) else ""
+
     def _list_rows(self) -> List[Tuple[str, Any, ViewRow]]:
         """(kind, payload, row) for the list screen, headers and hints included."""
         rows: List[Tuple[str, Any, ViewRow]] = []
-        shaders = "ON" if self.shaders else "off"
-        rows.append(("shaders", None, ViewRow("Server shaders", shaders + "   (this connection only)")))
         rows.append(("header", None, ViewRow("Quick connect", kind="header")))
         lh, lp = self.local
-        rows.append(("local", None, ViewRow("Local", "%s:%d%s" % (lh, lp, "  UDP only" if self.local_udp_only else ""))))
-        rows.append(("direct", None, ViewRow("Direct connect...", "%s:%d%s" % (
-            self.prefs.direct_host, self.prefs.direct_port, "  UDP only" if self.prefs.direct_udp_only else ""))))
+        rows.append(("local", None, ViewRow("Local", "%s:%d%s%s" % (
+            lh, lp, "  UDP only" if self.local_udp_only else "", self._shader_tag(lh, lp)))))
+        rows.append(("direct", None, ViewRow("Direct connect...", "%s:%d%s%s" % (
+            self.prefs.direct_host, self.prefs.direct_port, "  UDP only" if self.prefs.direct_udp_only else "",
+            self._shader_tag(self.prefs.direct_host, self.prefs.direct_port)))))
         if self.prefs.recent:
             rows.append(("header", None, ViewRow("Recent", kind="header")))
             for r in self.prefs.recent:
-                rows.append(("recent", r, ViewRow(r.name, "%s:%d%s" % (r.host, r.port, "  UDP only" if r.udp_only else ""))))
+                rows.append(("recent", r, ViewRow(r.name, "%s:%d%s%s" % (
+                    r.host, r.port, "  UDP only" if r.udp_only else "", self._shader_tag(r.host, r.port)))))
         rows.append(("header", None, ViewRow("List server: " + self.list_status, kind="header")))
         listed = [r for r in self.servers if r.is_3d or self.show_all]
         for r in listed:
-            detail = "%d player%s   %s:%d" % (r.players, "" if r.players == 1 else "s", r.host, r.port)
+            detail = "%d player%s   %s:%d%s" % (r.players, "" if r.players == 1 else "s", r.host, r.port,
+                                                self._shader_tag(r.host, r.port))
             rows.append(("server", r, ViewRow(r.name, detail, dim=not r.is_3d)))
         if not listed:
             rows.append(("hint", None, ViewRow("no servers listed (R or Square asks again)", kind="hint")))
@@ -487,7 +508,7 @@ class Launcher:
         self.index = min(self.index, max(len(items) - 1, 0))
         name = key.name
         if name == CHAR:                    # letters stand for the function keys on the list
-            name = {"h": SHOW_ALL, "r": REFRESH, "s": "toggle_shaders"}.get(key.text.lower(), "")
+            name = {"h": SHOW_ALL, "r": REFRESH, "s": TOGGLE_SHADERS}.get(key.text.lower(), "")
         if name == UP:
             self._move(-1, len(items))
         elif name == DOWN:
@@ -500,29 +521,37 @@ class Launcher:
         elif name == REFRESH:
             self.note = ""
             return self._begin_fetch() if self.has_credentials else self._open_credentials("list")
-        elif name == "toggle_shaders":
-            self.shaders = not self.shaders
+        elif name == TOGGLE_SHADERS:
+            return self._toggle_shaders(items)
         elif name == BACK:
             return [Quit()]
-        elif name in (SELECT, LEFT, RIGHT) and items:
+        elif name == SELECT and items:
             kind, payload, _row = items[self.index]
-            if kind == "shaders":
-                self.shaders = not self.shaders
-            elif name != SELECT:
-                return []
-            elif kind == "local":
+            if kind == "local":
                 lh, lp = self.local
-                return self._request(Target("Local %s:%d" % (lh, lp), lh, lp, self.local_udp_only, self.shaders))
+                return self._request(Target("Local %s:%d" % (lh, lp), lh, lp, self.local_udp_only, self.shader_on(lh, lp)))
             elif kind == "direct":
                 self._open_direct_form()
             elif kind == "recent":
-                return self._request(Target(payload.name, payload.host, payload.port, payload.udp_only, self.shaders))
+                return self._request(Target(payload.name, payload.host, payload.port, payload.udp_only,
+                                             self.shader_on(payload.host, payload.port)))
             elif kind == "server":
                 if not payload.is_3d:
                     self.note = "%s is not a 3D server: this client cannot join it." % payload.name
                     return []
-                return self._request(Target(payload.name, payload.host, payload.port, False, self.shaders))
+                return self._request(Target(payload.name, payload.host, payload.port, False, self.shader_on(payload.host, payload.port)))
         return []
+
+    def _toggle_shaders(self, items: List[Tuple[str, Any, ViewRow]]) -> List[Any]:
+        """Flip the stored server-shaders choice of the selected server (keyed by its address) and save it."""
+        addr = self._address_of(items[self.index][0], items[self.index][1]) if items else None
+        if addr is None:
+            self.note = "Select a server row to change its server shaders."
+            return []
+        self.prefs.set_shaders(addr[0], addr[1], not self.prefs.shaders_for(*addr))
+        if self.shaders_cli is not None:
+            self.note = "The command line forces server shaders %s for this run." % ("on" if self.shaders_cli else "off")
+        return [SavePrefs(self.prefs)]
 
     # -- connecting ---------------------------------------------------------------------------------------------
 
@@ -535,7 +564,6 @@ class Launcher:
         self.target = target
         self.mode, self.note, self.steps, self.progress_note = Mode.CONNECTING, "", [TODO] * len(STEPS), ""
         self.steps[0 if not target.udp_only else 1] = ACTIVE
-        self.shaders = False             # the toggle is per connection
         return [Connect(target, self.account or "guest", self.password)]
 
     def update_progress(self, progress: Progress) -> List[Any]:
@@ -574,7 +602,7 @@ class Launcher:
 
     def returned(self, note: str = "") -> None:
         """The game ended and the launcher is back on screen."""
-        self.mode, self.note, self.shaders = Mode.LIST, note, False
+        self.mode, self.note = Mode.LIST, note
 
     # -- forms --------------------------------------------------------------------------------------------------
 
@@ -642,7 +670,7 @@ class Launcher:
                 return []
             self.prefs.direct_host, self.prefs.direct_port, self.prefs.direct_udp_only = host, port, udp
             self.mode = Mode.LIST
-            return [SavePrefs(self.prefs)] + self._request(Target("%s:%d" % (host, port), host, port, udp, self.shaders))
+            return [SavePrefs(self.prefs)] + self._request(Target("%s:%d" % (host, port), host, port, udp, self.shader_on(host, port)))
         account = self._value("account").strip()
         if not account:
             self.note = "Enter an account name."
@@ -669,10 +697,13 @@ class Launcher:
             rows = [replace(row, selected=(i == cur)) for i, (_k, _p, row) in enumerate(items)]
             top = max(0, min(cur - max_rows // 2, len(rows) - max_rows)) if len(rows) > max_rows else 0
             shown = rows[top:top + max_rows]
-            foot = ("%s move   %s join   %s quit   Triangle show non-3D   Square refresh   left/right toggle shaders" % (nav, sel, back)
-                    if pad else "Up/Down move   Enter join   F2/H show non-3D   F5/R refresh   S shaders   Esc quit")
-            return View("pyreborn3d", tuple(shown), foot, self.note, SHADER_WARNING if self.shaders else
-                        "Server shaders: off. " + "(S toggles; ON compiles server-supplied shader code)",
+            foot = ("%s move   %s join   %s quit   Triangle show non-3D   Square refresh   R1 shaders" % (nav, sel, back)
+                    if pad else "Up/Down move   Enter join   F2/H show non-3D   F5/R refresh   S server shaders   Esc quit")
+            addr = self._address_of(*items[selectable[min(self.index, len(selectable) - 1)]][:2]) if selectable else None
+            on = addr is not None and self.shader_on(*addr)
+            return View("pyreborn3d", tuple(shown), foot, self.note, SHADER_WARNING if on else
+                        "Server shaders are off for every server unless you turn them on. "
+                        "(S, or R1 on a pad, toggles the selected server; ON compiles server-supplied shader code)",
                         top, max(len(rows) - top - len(shown), 0))
         if self.mode in (Mode.FORM, Mode.CREDENTIALS):
             rows = []

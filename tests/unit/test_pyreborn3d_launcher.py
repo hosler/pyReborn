@@ -131,22 +131,80 @@ def test_selection_wraps_and_skips_headers():
     first = [r.label for r in la.view().rows if r.selected]
     la.handle(Key(L.UP))
     last = [r.label for r in la.view().rows if r.selected]
-    assert first == ["Server shaders"] and last == ["Realm"]
+    assert first == ["Local"] and last == ["Realm"]
     la.handle(Key(L.DOWN))
     assert [r.label for r in la.view().rows if r.selected] == first
 
 
-def test_shaders_toggle_defaults_off_warns_and_resets_per_connection():
+def test_shaders_default_off_and_the_toggle_is_per_server_stored_and_kept():
     la = launcher()
-    assert la.shaders is False
-    assert "Server shaders: off" in la.view().warning
-    la.handle(Key(L.SELECT))                       # the first row is the toggle
-    assert la.shaders is True
-    assert "compile" in la.view().warning
+    la.set_servers([entry()])
+    assert "off for every server" in la.view().warning
     _select(la, "Local")
+    effects = la.handle(Key(L.CHAR, "s"))                  # S on the selected row
+    assert types(effects) == ["SavePrefs"] and la.prefs.shaders_for("127.0.0.1", 14950)
+    assert "compile" in la.view().warning and "shaders ON" in la.view().rows[1].detail
     c = la.handle(Key(L.SELECT))[0]
     assert c.target.shaders is True
-    assert la.shaders is False                     # per connection
+    la.returned()
+    assert la.prefs.shaders_for("127.0.0.1", 14950)        # kept after the connection
+    _select(la, "Realm")                                    # another server is still off
+    assert la.handle(Key(L.SELECT))[0].target.shaders is False
+    la.returned()
+    _select(la, "Local")
+    la.handle(Key(L.TOGGLE_SHADERS))                        # the pad button toggles too: back off
+    assert not la.prefs.shaders_for("127.0.0.1", 14950)
+
+
+def test_a_hostile_server_name_cannot_change_the_stored_key():
+    la = launcher()
+    evil = "127.0.0.1:14950 evil\x00:1\n"
+    la.set_servers([entry(name=evil, ip="203.0.113.7", port=14951)])
+    row = [r for r in la.view().rows if "203.0.113.7" in r.detail][0]
+    _select(la, row.label)
+    la.handle(Key(L.CHAR, "s"))
+    assert la.prefs.shaders_on == ["203.0.113.7:14951"]
+    assert LP.from_json(la.prefs.to_json()).shaders_on == ["203.0.113.7:14951"]
+
+
+def test_precedence_command_line_then_stored_then_off(tmp_path):
+    p = LP.LauncherPrefs()
+    assert LP.resolve_server_shaders(None, p, "h.example.com", 1) is False
+    p.set_shaders("H.Example.com", 1, True)                  # host case does not matter
+    assert LP.resolve_server_shaders(None, p, "h.example.com", 1) is True
+    assert LP.resolve_server_shaders(False, p, "h.example.com", 1) is False      # --no-server-shaders wins
+    assert LP.resolve_server_shaders(True, LP.LauncherPrefs(), "h.example.com", 1) is True   # --server-shaders wins
+    assert LP.resolve_server_shaders(None, p, "h.example.com", 2) is False       # another port
+    la = L.Launcher(p, "a", "b", shaders_cli=False)
+    assert la.shader_on("h.example.com", 1) is False and la.shader_on("x.example.com", 1) is False
+    la.handle(Key(L.CHAR, "s"))                              # nothing selectable matters here: no crash, stored only
+
+
+def test_command_line_flags_parse_to_none_true_false():
+    from pyreborn3d import app
+    parse = app.build_parser().parse_args
+    assert parse([]).server_shaders is None
+    assert parse(["--server-shaders"]).server_shaders is True
+    assert parse(["--no-server-shaders"]).server_shaders is False
+    with pytest.raises(SystemExit):
+        parse(["--server-shaders", "--no-server-shaders"])
+
+
+def test_shader_choices_round_trip_0600_and_untrusted_entries_drop(tmp_path):
+    path = tmp_path / "sub" / "launcher.json"
+    p = LP.LauncherPrefs()
+    p.set_shaders("203.0.113.7", 14950, True)
+    p.set_shaders("203.0.113.8", 14950, True)
+    p.set_shaders("203.0.113.8", 14950, False)
+    assert LP.save(p, path) and stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert LP.load(path).shaders_on == ["203.0.113.7:14950"]
+    assert LP.store_shaders("198.51.100.1", 5, True, path)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert LP.load(path).shaders_on == ["203.0.113.7:14950", "198.51.100.1:5"]
+    path.write_text(json.dumps({"shaders_on": ["bad host:1", "ok.example.com:99999", 5, "ok.example.com:7", "x"]}))
+    assert LP.load(path).shaders_on == ["ok.example.com:7"]
+    path.write_text(json.dumps({"shaders_on": ["h%d.example.com:1" % i for i in range(200)]}))
+    assert len(LP.load(path).shaders_on) == LP.SHADERS_MAX
 
 
 def test_direct_form_edits_validates_and_connects():
@@ -259,8 +317,8 @@ def test_char_shortcuts_on_the_list():
     la.handle(Key(L.CHAR, "h"))
     assert la.show_all
     assert types(la.handle(Key(L.CHAR, "r"))) == ["Fetch"]
-    la.handle(Key(L.CHAR, "s"))
-    assert la.shaders
+    la.handle(Key(L.CHAR, "s"))                    # S on the selected row (Local)
+    assert la.prefs.shaders_for("127.0.0.1", 14950)
 
 
 def test_escape_on_the_list_quits_and_recent_remembers_five_most_recent_first():
@@ -526,11 +584,11 @@ def test_core_saves_credentials_only_through_the_saver(tmp_path):
     assert not (tmp_path / "launcher.json").exists()          # the launcher's own file never sees the account
 
 
-def test_connection_args_carry_the_per_connection_shader_choice():
+def test_connection_args_keep_the_command_line_shader_value():
     from pyreborn3d import launcher_app as A
-    base = SimpleNamespace(host=None, port=None, udp_only=False, server_shaders=True)
-    ns = A.connection_args(base, L.Target("x", "10.0.0.1", 99, True, False))
-    assert (ns.host, ns.port, ns.udp_only, ns.server_shaders) == ("10.0.0.1", 99, True, False)
+    base = SimpleNamespace(host=None, port=None, udp_only=False, server_shaders=None)
+    ns = A.connection_args(base, L.Target("x", "10.0.0.1", 99, True, True))
+    assert (ns.host, ns.port, ns.udp_only, ns.server_shaders, ns.shaders_choice) == ("10.0.0.1", 99, True, None, True)
     assert base.host is None
 
 
@@ -576,3 +634,70 @@ def test_whitespace_only_or_padded_server_names_cannot_make_a_blank_row():
                                 entry(name="​‮ ", ip="203.0.113.9")])
     names = sorted(r.name for r in rows)
     assert names == ["(unnamed)", "(unnamed)", "Realm Two"]
+
+
+def test_a_held_stick_or_dpad_never_toggles_or_saves_shader_choices():
+    la = L.Launcher(LP.LauncherPrefs(), "a", "b", fetch_list=False)
+    nav = L.PadNavigator()
+
+    def st(ax, ay, buttons=()):
+        down = [0] * 15
+        for b in buttons:
+            down[b] = 1
+        return SimpleNamespace(axes=(ax, ay), buttons=tuple(down))
+
+    t, effects = 0.0, []
+    nav.poll(st(0, 0), t)
+    for ax, ay in ((0.9, 0), (-0.9, 0), (0.75, 0.75), (-0.75, -0.75)):
+        for _ in range(40):
+            t += 0.05
+            for k in nav.poll(st(ax, ay), t):
+                effects += la.handle(k)
+    for _ in range(40):                                      # D-pad left and right held
+        t += 0.05
+        for k in nav.poll(st(0, 0, (12, 14)), t):
+            effects += la.handle(k)
+    assert la.prefs.shaders_on == [] and "SavePrefs" not in types(effects)
+
+
+def test_the_pad_shader_button_is_edge_triggered_and_toggles_once():
+    la = L.Launcher(LP.LauncherPrefs(), "a", "b", fetch_list=False)
+    nav = L.PadNavigator()
+    up = SimpleNamespace(axes=(0, 0), buttons=(0,) * 15)
+    down = SimpleNamespace(axes=(0, 0), buttons=tuple(1 if i == 5 else 0 for i in range(15)))
+    nav.poll(up, 0.0)
+    keys = []
+    for i in range(30):
+        keys += nav.poll(down, 0.1 + i * 0.1)
+    assert [k.name for k in keys] == [L.TOGGLE_SHADERS]
+    _select(la, "Local")
+    la.handle(keys[0])
+    assert la.prefs.shaders_for("127.0.0.1", 14950)
+
+
+@pytest.mark.parametrize("bad", ["h.example.com:\u00b2", "h.example.com:" + "1" * 5000, "h.example.com:\u0661",
+                                 "h.example.com:123456", "h.example.com:0", "h.example.com:-1", "h.example.com:"])
+def test_hostile_stored_ports_drop_only_that_entry(bad):
+    data = {"shaders_on": [bad, "ok.example.com:7"], "recent": [{"name": "x", "host": "a.example.com", "port": 1}]}
+    p = LP.from_json(data)
+    assert p.shaders_on == ["ok.example.com:7"] and len(p.recent) == 1
+
+
+def test_a_failed_prefs_write_shows_a_note_and_the_game_gets_the_launchers_choice(tmp_path):
+    core, _ = make_core(tmp_path, [])
+    core.launcher.fetch_list = False
+    core.start()
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file where a directory is needed")
+    core._store_path = blocked / "launcher.json"
+    _select(core.launcher, "Local")
+    core.feed(Key(L.CHAR, "s"))                              # on, but the write fails
+    assert "Could not save" in core.launcher.note
+    assert core.launcher.shader_on("127.0.0.1", 14950)
+    core.feed(Key(L.CHAR, "s"))                              # off again, write fails again
+    from pyreborn3d import app, launcher_app as A
+    t = L.Target("Local", "127.0.0.1", 14950, False, core.launcher.shader_on("127.0.0.1", 14950))
+    ns = A.connection_args(SimpleNamespace(host=None, port=None, udp_only=False, server_shaders=None), t)
+    ns.launcher_prefs_file = tmp_path / "stale.json"
+    LP.store_shaders("127.0.0.1", 14950, True, ns.launcher_prefs_file)       # the file still says ON
+    assert app.server_shaders_enabled(ns) is False           # but the screen said off

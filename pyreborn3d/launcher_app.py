@@ -30,10 +30,12 @@ LISTSERVER_TIMEOUT_S = 12.0
 
 
 def connection_args(base: argparse.Namespace, target: Target) -> argparse.Namespace:
-    """The command-line namespace for one connection: ``base`` with the host, port, transport and shader choice
-    of ``target`` (the launcher's per-connection toggle replaces ``--server-shaders``)."""
+    """The command-line namespace for one connection: ``base`` with the host, port and transport of ``target``.
+    ``server_shaders`` stays the command-line value (None unless a flag was given). ``shaders_choice`` is the
+    launcher's own answer for the address (command line, then its in-memory choice, then off): the game uses it
+    when no flag is set, so "off" on the launcher screen means off in the game even if the file write failed."""
     ns = argparse.Namespace(**vars(base))
-    ns.host, ns.port, ns.udp_only, ns.server_shaders = target.host, target.port, target.udp_only, target.shaders
+    ns.host, ns.port, ns.udp_only, ns.shaders_choice = target.host, target.port, target.udp_only, target.shaders
     return ns
 
 
@@ -163,7 +165,9 @@ class LauncherCore:
                 except Exception as exc:
                     print("could not save the account: %s" % clean_text(exc, 100), flush=True)
             elif isinstance(e, SavePrefs):
-                launcher_prefs.save(e.prefs, self._store_path)
+                if not launcher_prefs.save(e.prefs, self._store_path):
+                    self.launcher.note = "Could not save the preferences file; this choice lasts until you quit."
+                    print("could not save the launcher preferences", flush=True)
             elif isinstance(e, Quit):
                 self.quit = True
             elif isinstance(e, Enter):
@@ -223,6 +227,11 @@ class LauncherCore:
                 self.orphans.append(self.job)         # closed by the reaper once its thread is done
                 self.job = None
 
+    def reload_shader_choices(self) -> None:
+        """A game may have stored a server-shaders choice (the in-game key): take it before the launcher saves its
+        own copy of the file."""
+        self.launcher.prefs.shaders_on = launcher_prefs.load(self._store_path).shaders_on
+
     def take_entered(self) -> Optional[Tuple[Target, Session3D]]:
         e, self.entered = self.entered, None
         return e
@@ -250,7 +259,8 @@ def build_core(args: argparse.Namespace, **kw: Any) -> LauncherCore:
     prefs = launcher_prefs.load(kw.pop("store_path", None))
     la = Launcher(prefs, account, password, local_port=getattr(args, "local_port", None) or 14950,
                   local_udp_only=bool(args.udp_only), list_server=list_host,
-                  fetch_list=not getattr(args, "no_listserver", False))
+                  fetch_list=not getattr(args, "no_listserver", False),
+                  shaders_cli=getattr(args, "server_shaders", None))
     return LauncherCore(args, la, list_host, list_port, **kw)
 
 
@@ -272,6 +282,7 @@ def run_window_app(args: argparse.Namespace, first: Optional[Session3D] = None) 
         if first is not None:
             code, why = play_in_window(glfw, window, ctx, args, first)
             first.close()
+            core.reload_shader_choices()
             if why != "leave":
                 return code
         key_names = {getattr(glfw, "KEY_" + n): v for n, v in KEYBOARD_BINDINGS.items() if hasattr(glfw, "KEY_" + n)}
@@ -322,6 +333,7 @@ def run_window_app(args: argparse.Namespace, first: Optional[Session3D] = None) 
                     code, why = play_in_window(glfw, window, ctx, ns, session)
                 finally:
                     session.close()
+                core.reload_shader_choices()
                 core.launcher.returned("left %s" % target.name)
                 install()
                 nav.reset()

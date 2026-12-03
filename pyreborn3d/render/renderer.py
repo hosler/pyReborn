@@ -527,6 +527,9 @@ class Renderer:
         self._proj_m = np.identity(4)
         self._eye = (0.0, 0.0, 0.0)
         self.pose_scales_ignored = 0
+        #: objects whose script gave a shader that was not run because server shaders are off (cumulative; the
+        #: app's one-time hint reads it)
+        self.shader_pairs_skipped = 0
         self.server_draws = 0
         self.overrides_applied = 0
         # the script overlay: one RGBA texture, uploaded only when it changed
@@ -849,8 +852,19 @@ class Renderer:
         last good program while newer text of the same shape waits (:class:`.object_shaders.ObjectShaders`)."""
         slots = self.object_shaders
         if slots is None:
+            if any((getattr(ov, "shaders", None) or {}).values()):
+                self.shader_pairs_skipped += 1
             return None
         return slots.program(index, ov)
+
+    def enable_server_shaders(self) -> None:
+        """Turn server shaders on for the rest of the session (the user's key). Every program still goes through
+        the validator and the cache's compile path as it arrives; the effective-object cache is dropped so the
+        next frame asks for programs."""
+        if self.shader_cache is None:
+            self.shader_cache = ShaderCache(self.ctx)
+            self.object_shaders = ObjectShaders(self.shader_cache)
+            self._effs = {}
 
     @property
     def shader_status(self) -> str:

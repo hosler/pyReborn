@@ -29,7 +29,7 @@ conveniences of this client W/A/S/D also count as the arrow keys and a gamepad i
 (:func:`pyreborn3d.controls.script_input`): left stick = arrow keys (a partial tilt also holds Shift, slow walk),
 right stick = a right-button drag, Triangle = F8 (once per press), L2/R2 = Page Down/Page Up. A chat entry or a focused GUI text
 field takes all of it. Script GUI and image layers draw as one overlay above the scene. ``--server-shaders``
-(off by default) draws objects with the shaders scripts assign (render/server_shaders.py).
+(off unless the user allowed that server; ``--no-server-shaders`` forces off) draws objects with the shaders scripts assign (render/server_shaders.py).
 
 ``--screenshot PATH --frames N [--camera x,y,z,yaw,pitch]`` renders offscreen (EGL, no
 window), saves a PNG after N frames and exits non-zero if neither a control object nor any ghost arrived
@@ -154,9 +154,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-scripts", action="store_true", help="do not run the scripts the server sends")
     p.add_argument("--collision", choices=("auto", "on", "off"), default="auto",
                    help="predict walls: auto (like the 5.12 client, none, until the server refuses a step), on, off")
-    p.add_argument("--server-shaders", action="store_true",
-                   help="draw objects with the GLSL shaders server scripts assign (translated and validated "
-                        "first, then compiled by your GPU driver); off by default")
+    shaders = p.add_mutually_exclusive_group()
+    shaders.add_argument("--server-shaders", dest="server_shaders", action="store_true", default=None,
+                         help="draw objects with the GLSL shaders server scripts assign (translated and validated "
+                              "first, then compiled by your GPU driver) for this run; without either flag the "
+                              "launcher's stored per-server choice applies (F4 in a game, or S in the launcher), "
+                              "and the default is off")
+    shaders.add_argument("--no-server-shaders", dest="server_shaders", action="store_false",
+                         help="never run server shaders in this run, whatever is stored for the server")
     p.add_argument("--no-listserver", action="store_true", help="launcher: do not ask the list server at start")
     p.add_argument("--local-port", type=int, default=None, help="launcher: the Local row's port (default 14950)")
     p.add_argument("--launcher-steps", metavar="STEPS", help="offscreen: script the launcher (see launcher_app.py)")
@@ -168,6 +173,142 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--settle", type=float, default=4.0,
                    help="screenshot: with ghosts but no control object, wait this long after the last new ghost")
     return p
+
+
+def server_shaders_enabled(args: argparse.Namespace) -> bool:
+    """Command line, then the stored choice for the address connected to (``args.host``/``args.port``, never a
+    name the server sent), then off."""
+    from . import launcher_prefs
+    cli = getattr(args, "server_shaders", None)
+    if cli is not None:
+        return bool(cli)
+    if getattr(args, "shaders_choice", None) is not None:      # the launcher's answer (its file write may have failed)
+        return bool(args.shaders_choice)
+    return launcher_prefs.resolve_server_shaders(
+        None, launcher_prefs.load(getattr(args, "launcher_prefs_file", None)), args.host or "127.0.0.1",
+        args.port)
+
+
+SHADER_KEY = "Ctrl+F4"
+SHADER_HINT_S = 10.0
+SHADER_CONFIRM_S = 5.0
+
+
+class ShaderHint:
+    """Tells the user once per session that the server sent shaders the client did not run (server shaders off):
+    a line on stderr, and a HUD line for SHADER_HINT_S seconds. ``update`` is called each frame.
+
+    It also owns the two-press approval: :meth:`press` (the Ctrl+F4 chord) does nothing until the hint has fired,
+    the first press shows a client-drawn prompt naming the dialled address for SHADER_CONFIRM_S seconds, and only a
+    second press inside that window returns True."""
+
+    def __init__(self, host: str, port: int, forced_off: bool = False, err=None) -> None:
+        self.host, self.port, self.forced_off = clean_text(host, 80), port, forced_off
+        self._err = err
+        self._shown_at: Optional[float] = None
+        self._asked_at: Optional[float] = None
+
+    @property
+    def armed(self) -> bool:
+        """A shader was really skipped in this session."""
+        return self._shown_at is not None
+
+    def _say(self, text: str) -> None:
+        print(text, file=self._err or sys.stderr, flush=True)
+
+    def update(self, skipped: int, now: float) -> List[str]:
+        """The hint's HUD lines (stderr is printed here, whatever the HUD settings)."""
+        if self._shown_at is None:
+            if skipped <= 0:
+                return []
+            self._shown_at = now
+            how = ("start without --no-server-shaders" if self.forced_off else
+                   "press %s twice to allow them for this server (remembered), start with --server-shaders for one "
+                   "run, or switch it on in the launcher with S" % SHADER_KEY)
+            self._say("pyreborn3d: %s:%d sends shaders (they drive the character's poses) and server shaders are "
+                      "off, so the character keeps its default pose; %s" % (self.host, self.port, how))
+        if now - self._shown_at >= SHADER_HINT_S:
+            return []
+        return ["server sends shaders, they are off: " + (
+            "--no-server-shaders is set" if self.forced_off else "%s twice turns them on for this server" % SHADER_KEY)]
+
+    def press(self, now: float) -> bool:
+        """The approval chord was pressed (and is allowed: no flag, no chat, no text field, shaders off). True
+        when this press confirms."""
+        if not self.armed or self.forced_off:
+            return False
+        if self._asked_at is not None and now - self._asked_at <= SHADER_CONFIRM_S:
+            self._asked_at = None
+            return True
+        self._asked_at = now
+        self._say("pyreborn3d: allow server shaders from %s:%d? press %s again within %d s to confirm" % (
+            self.host, self.port, SHADER_KEY, SHADER_CONFIRM_S))
+        return False
+
+    def prompt(self, now: float) -> List[str]:
+        """The client-drawn confirmation line while it is open (drawn after the script GUI)."""
+        if self._asked_at is None or now - self._asked_at > SHADER_CONFIRM_S:
+            return []
+        return ["Allow shaders from %s:%d? %s again to confirm" % (self.host, self.port, SHADER_KEY)]
+
+
+class ApprovalChord:
+    """Ctrl+F4 as the window loop sees it. ``key`` says whether the event is part of the chord (swallow it: no
+    held-key tracking, no script input, no GUI) and whether it confirmed the approval.
+
+    One rule keeps press and release paired: an F4 press decides what the whole press is. Pressed with Ctrl it is
+    the chord, and every repeat and the release are swallowed whatever Ctrl does afterwards; pressed plain it is
+    delivered whole (repeats and release too, even if Ctrl went down in between) and never counts as the chord.
+    The chord is inert (swallowed, never approving) with a flag set, chat or a GUI text field focused."""
+
+    def __init__(self, hint: ShaderHint, flag_set: bool) -> None:
+        self.hint, self.flag_set = hint, flag_set
+        self._mode: Optional[str] = None     # "chord" or "plain" while an F4 press is down
+
+    def key(self, is_f4: bool, ctrl: bool, action: int, press: int, release: int, text_focus: bool,
+            now: float) -> Tuple[bool, bool]:
+        if not is_f4:
+            return False, False
+        if action == press:
+            self._mode = "chord" if ctrl else "plain"
+        elif self._mode is None:             # a repeat or release with no press seen: Ctrl decides
+            self._mode = "chord" if ctrl and action != release else "plain"
+        mode = self._mode
+        if action == release:
+            self._mode = None
+        if mode != "chord":
+            return False, False
+        if action != press or text_focus or self.flag_set:
+            return True, False
+        return True, self.hint.press(now)
+
+
+def route_key_event(chord: ApprovalChord, held: set, key: int, action: int, mods: int, glfw: Any,
+                    blocked: bool, now: float) -> Tuple[bool, bool]:
+    """The head of the window's key handler: the approval chord, then the held-key set the scripts poll.
+    Returns (swallowed, confirmed). A swallowed event never reaches ``held``, the scripts or the GUI; a swallowed
+    release also clears the key from ``held``."""
+    swallow, confirmed = chord.key(key == glfw.KEY_F4, bool(mods & glfw.MOD_CONTROL), action, glfw.PRESS,
+                                   glfw.RELEASE, blocked, now)
+    if swallow:
+        if action == glfw.RELEASE:
+            held.discard(key)
+        return True, confirmed
+    if action == glfw.RELEASE:
+        held.discard(key)
+    elif len(held) < 64:
+        held.add(key)
+    return False, False
+
+
+def allow_server_shaders(renderer, args: argparse.Namespace) -> None:
+    """The user confirmed the shaders chord: allow this server (the address connected to) from now on, and now."""
+    from . import launcher_prefs
+    host = args.host or "127.0.0.1"
+    stored = launcher_prefs.store_shaders(host, args.port, True, getattr(args, "launcher_prefs_file", None))
+    renderer.enable_server_shaders()
+    print("server shaders on for %s:%d%s" % (host, args.port, "" if stored else " (could not store the choice)"),
+          flush=True)
 
 
 def make_asset_store(args: argparse.Namespace):
@@ -471,8 +612,9 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
     store = make_asset_store(args)
     renderer = target = None
     try:
-        renderer = Renderer(ctx, store, server_shaders=args.server_shaders)
+        renderer = Renderer(ctx, store, server_shaders=server_shaders_enabled(args))
         attach_textures(renderer, session)
+        shader_hint = ShaderHint(args.host or "127.0.0.1", args.port, forced_off=getattr(args, "server_shaders", None) is False)
         target = OffscreenTarget(ctx, size)
         camera = _make_camera(args)
         guard, auto = FrameGuard(), AutoView(place=not args.camera)
@@ -572,8 +714,11 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
                 guard.run("overlay", ui.update_overlay, renderer, size)
             guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
+            hint = shader_hint.update(renderer.shader_pairs_skipped, now)
+            if args.no_hud:
+                hint = []
             guard.run("render", renderer.render, session.world, camera, size, target.draw_target,
-                      [] if args.no_hud else hud_lines(session, camera, 0.0, frame, renderer=renderer),
+                      [] if args.no_hud else hint + hud_lines(session, camera, 0.0, frame, renderer=renderer),
                       scene_view(frame, not args.no_hud, args.show_names))
             session.report_field_of_view(camera.horizontal_fov)         # what was just drawn with
             drawn += 1
@@ -800,7 +945,9 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
     its context stay open; the renderer, its asset worker and GL objects are released here."""
     from .render.renderer import Renderer
     size = parse_size(args.size)
-    renderer = Renderer(ctx, make_asset_store(args), server_shaders=args.server_shaders)
+    renderer = Renderer(ctx, make_asset_store(args), server_shaders=server_shaders_enabled(args))
+    shader_hint = ShaderHint(args.host or "127.0.0.1", args.port, forced_off=getattr(args, "server_shaders", None) is False)
+    chord = ApprovalChord(shader_hint, flag_set=getattr(args, "server_shaders", None) is not None)
     attach_textures(renderer, session)
     camera = _make_camera(args)
     guard, auto = FrameGuard(), AutoView(place=not args.camera)
@@ -843,10 +990,14 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
         """Edges only: the chat line, the mode and HUD keys. Held keys are polled each frame (and tracked here
         for the scripts)."""
         nonlocal quit_requested, leave_requested
-        if action == glfw.RELEASE:
-            held_glfw.discard(key)
-        elif len(held_glfw) < 64:
-            held_glfw.add(key)
+        swallow, confirmed = route_key_event(
+            chord, held_glfw, key, action, mods, glfw,
+            inp.chat.active or (ui is not None and ui.keyboard_captured) or renderer.shader_cache is not None,
+            time.monotonic())
+        if swallow:                          # the approval chord belongs to the client: scripts and GUI never see it
+            if confirmed and renderer.shader_cache is None:
+                allow_server_shaders(renderer, args)
+            return
         if action == glfw.PRESS and is_quit_chord(key, mods, glfw.KEY_Q, glfw.MOD_CONTROL):
             quit_requested = True
             return
@@ -1001,8 +1152,10 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
                           (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
                 if now - hud_at >= HUD_REFRESH_S:
                     hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0], renderer)), now
+                hint = shader_hint.update(renderer.shader_pairs_skipped, now)       # prints its stderr line either way
+                hint = [] if args.no_hud else hint
                 guard.run("render", renderer.render, session.world, camera, (fbw, fbh), ctx.screen,
-                          hud if inp.hud_visible else [], scene_view(frame, inp.hud_visible, inp.names_visible))
+                          shader_hint.prompt(now) + hint + (hud if inp.hud_visible else []), scene_view(frame, inp.hud_visible, inp.names_visible))
                 session.report_field_of_view(camera.horizontal_fov)     # what was just drawn with
             glfw.swap_buffers(window)
             spare = FRAME_TARGET_S - (time.monotonic() - now)
