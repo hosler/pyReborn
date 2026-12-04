@@ -31,6 +31,7 @@ from . import water as water_mod
 from .. import figure
 from ..controls import HOLE, MISSING, OUTSIDE, sample_terrain
 from .gpu_assets import GpuAssets
+from .grass import GrassDraw
 from .object_shaders import ObjectShaders
 from .server_shaders import DrawState, ServerProgram, ShaderCache, native_scale
 from .sky_box import BOTTOM_FACE, SKY_FACES, build_sky_faces
@@ -477,6 +478,7 @@ class Renderer:
         self._sky_vaos = [ctx.vertex_array(self.skybox, [(ctx.buffer(data.tobytes()), "3f 2f 1f", "in_pos", "in_uv",
                                                           "in_fog")]) for data in build_sky_faces()]
         self.shapes_drawn = 0
+        self.grass = GrassDraw(ctx)
         corners = np.array([0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1], dtype="f4")
         self._corner_vbo = ctx.buffer(corners.tobytes())
         self.label_vao = ctx.vertex_array(self.label, [(self._corner_vbo, "2f", "in_corner")])
@@ -586,6 +588,18 @@ class Renderer:
                           + sum(g.count for gs in self.chunk_groups.values() for _a, _b, g in gs)) // 3
         return rebuilt
 
+    # -- replicator cover -----------------------------------------------------
+
+    def update_cover(self, world: Any, eye_xy: Tuple[float, float]) -> int:
+        """One frame of grass: step the world's cover around the control object (the eye when there is none)
+        and upload the instance arrays when they were rebuilt. A texture counts as loaded once it is on the GPU
+        (asking for it here queues the file). Returns the placement work done."""
+        own = world.own_position
+        control = own if own is not None else (eye_xy[0], eye_xy[1], 0.0)
+        work = world.cover.step(control, world.terrain, lambda name: self.gpu.texture(name) is not None)
+        self.grass.upload(world.cover)
+        return work
+
     # -- text textures --------------------------------------------------------
 
     def _text_texture(self, text: str, size: int, color: Sequence[int]) -> Tuple[moderngl.Texture, int, int]:
@@ -664,6 +678,9 @@ class Renderer:
 
         self._draw_shadows(world, objects, vp)
         self._draw_objects(world, objects)
+        own = world.own_position
+        self.grass.draw(world.cover, self.gpu.texture, self._light_uniforms(env, eye), space.gl_bytes(vp),
+                        (own[0], own[1]) if own is not None else (float(eye[0]), float(eye[1])))
         self._draw_water(world, eye, env, vp, camera.near, camera.far)
 
         ctx.enable(moderngl.BLEND)
@@ -1228,6 +1245,7 @@ class Renderer:
             tex.release()
         self._panel.clear()
         self.gpu.release()
+        self.grass.release()
         for mesh in list(self.chunks.values()) + [self.box, self.disc] + [g for gs in self.chunk_groups.values() for _a, _b, g in gs]:
             mesh.release()
         self.chunks.clear()

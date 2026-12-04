@@ -31,6 +31,12 @@ right stick = a right-button drag, Triangle = F8 (once per press), L2/R2 = Page 
 field takes all of it. Script GUI and image layers draw as one overlay above the scene. ``--server-shaders``
 (off unless the user allowed that server; ``--no-server-shaders`` forces off) draws objects with the shaders scripts assign (render/server_shaders.py).
 
+``--grass-layout natural|reference`` (default natural): replicator grass is placed by the library exactly as the
+reference client documents it, on a regular grid per cell, with its dead spot (no cover while the control object is
+within about 4 m of the world origin); ``natural`` moves each piece by a small deterministic offset when it is drawn so
+the rows do not show, and grows cover at the origin too (a deliberate visual departure, see :mod:`pyreborn3d.cover`),
+``reference`` draws the exact grid and keeps the dead spot.
+
 ``--screenshot PATH --frames N [--camera x,y,z,yaw,pitch]`` renders offscreen (EGL, no
 window), saves a PNG after N frames and exits non-zero if neither a control object nor any ghost arrived
 (a server that selects no control object is settled after ``--settle`` seconds and its ghosts are drawn).
@@ -162,6 +168,11 @@ def build_parser() -> argparse.ArgumentParser:
                               "and the default is off")
     shaders.add_argument("--no-server-shaders", dest="server_shaders", action="store_false",
                          help="never run server shaders in this run, whatever is stored for the server")
+    p.add_argument("--grass-layout", choices=("natural", "reference"), default="natural",
+                   help="replicator grass: natural (default) moves each piece a little when drawn so the "
+                        "reference's regular rows do not show, and grows cover at the world origin too; "
+                        "reference draws the documented grid exactly and keeps the reference's dead spot "
+                        "(no cover within about 4 m of the origin)")
     p.add_argument("--no-listserver", action="store_true", help="launcher: do not ask the list server at start")
     p.add_argument("--local-port", type=int, default=None, help="launcher: the Local row's port (default 14950)")
     p.add_argument("--launcher-steps", metavar="STEPS", help="offscreen: script the launcher (see launcher_app.py)")
@@ -443,6 +454,8 @@ def hud_lines(session: Session3D, camera, fps: float, frame: Optional[Frame] = N
              "camera %s" % mode, script_status(session, frame)]
     if renderer is not None and session.scripts is not None:
         lines.append(renderer.shader_status)
+    if w.cover.replicators:
+        lines.append(w.cover.hud_line())
     if pad_name:
         lines.append("controller: %s" % pad_name)
     hint = hints.get(mode, hints["free"])
@@ -714,6 +727,7 @@ def offscreen_play(args: argparse.Namespace, session: Session3D, ctx: Any) -> in
                 guard.run("overlay", ui.update_overlay, renderer, size)
             guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                       (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
+            guard.run("cover", renderer.update_cover, session.world, (float(camera.eye[0]), float(camera.eye[1])))
             hint = shader_hint.update(renderer.shader_pairs_skipped, now)
             if args.no_hud:
                 hint = []
@@ -1150,6 +1164,7 @@ def play_in_window(glfw: Any, window: Any, ctx: Any, args: argparse.Namespace, s
                     guard.run("overlay", ui.update_overlay, renderer, (fbw, fbh))
                 guard.run("terrain upload", renderer.update_terrain, session.world.terrain,
                           (float(camera.eye[0]), float(camera.eye[1])), 8, session.world.materials)
+                guard.run("cover", renderer.update_cover, session.world, (float(camera.eye[0]), float(camera.eye[1])))
                 if now - hud_at >= HUD_REFRESH_S:
                     hud, hud_at = ([] if args.no_hud else hud_lines(session, camera, fps, frame, pad_name, source[0], renderer)), now
                 hint = shader_hint.update(renderer.shader_pairs_skipped, now)       # prints its stderr line either way
@@ -1199,6 +1214,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     session = Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
                         on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True),
                         terrain_cache_dir=None if args.no_terrain_cache else terrain_cache_dir(args.host, args.port))
+    session.world.cover.natural_layout = args.grass_layout == "natural"
     if not session.open():
         print("open failed: %s" % session.failure, flush=True)
         return 1

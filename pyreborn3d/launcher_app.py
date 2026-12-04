@@ -40,9 +40,11 @@ def connection_args(base: argparse.Namespace, target: Target) -> argparse.Namesp
 
 
 def make_session(args: argparse.Namespace, account: str, password: str, t0: float) -> Session3D:
-    return Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
-                     on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True),
-                     terrain_cache_dir=None if args.no_terrain_cache else terrain_cache_dir(args.host, args.port))
+    session = Session3D(args.host, args.port, udp_only=args.udp_only, account=account, password=password,
+                        on_log=lambda t: print("[%6.2f] %s" % (time.monotonic() - t0, t), flush=True),
+                        terrain_cache_dir=None if args.no_terrain_cache else terrain_cache_dir(args.host, args.port))
+    session.world.cover.natural_layout = getattr(args, "grass_layout", "natural") == "natural"
+    return session
 
 
 class ConnectionJob:

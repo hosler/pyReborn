@@ -32,10 +32,12 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tu
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, GhostCreated, GhostUpdated,
                                     Link3D, LinkState, LoginStep, Rejected, TextChannelMessage)
 from reborn_protocol.link3d.link_events import TerrainChunkReceived
-from reborn_protocol.link3d.objects import CameraState, GameObjectState, SkyState, WaterBlockState
+from reborn_protocol.link3d.objects import CameraState, GameObjectState, ReplicatorState, SkyState, WaterBlockState
 
 from .sanitize import FOV_MAX_DEGREES, MAX_TEXTURES_PER_SHAPE, clean_text, parse_materials, texture_request_name, usable_asset_name
 from .chat import compose_line
+from .cover import GRASS_CLASSES, MAX_NAMES, SHAPEFILES_MAX
+from reborn_protocol.link3d.replicate import split_names
 from .terrain_cache import TerrainCache
 from .transport import UdpTransport
 from .world import Vec3, World
@@ -313,7 +315,7 @@ class Session3D:
         elif isinstance(ev, Connected):
             self.note("link connected (protocol %d, %d object classes)" % (ev.protocol, len(ev.object_classes)))
         if isinstance(ev, (GhostCreated, GhostUpdated)):
-            self._note_state_assets(ev.state)
+            self._note_state_assets(ev.state, ev.class_name)
         elif isinstance(ev, TextChannelMessage) and ev.message.s2 == "setmaterials":
             for name in parse_materials(ev.message):
                 if len(self._asset_seen) >= MAX_ASSET_NAMES:
@@ -516,7 +518,7 @@ class Session3D:
 
     # -- assets ---------------------------------------------------------------
 
-    def _note_state_assets(self, state: Any) -> None:
+    def _note_state_assets(self, state: Any, class_name: str = "") -> None:
         obj = state.object if isinstance(state, CameraState) else state
         if isinstance(obj, GameObjectState):
             self._want_asset(obj.shape)
@@ -532,6 +534,11 @@ class Session3D:
         elif isinstance(state, WaterBlockState):
             for name in state.textures + state.submerge_textures:
                 self._want_asset(name)
+        elif isinstance(state, ReplicatorState):
+            # grass names its textures in shapefiles; a shape replicator's .3ds files are not drawn, so not asked for
+            if class_name in GRASS_CLASSES:
+                for name in split_names(clean_text(state.shape_files, SHAPEFILES_MAX))[:MAX_NAMES]:
+                    self._want_asset(name)
 
     def _want_asset(self, name: str) -> None:
         name = name.strip()

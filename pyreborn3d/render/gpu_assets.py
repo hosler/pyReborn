@@ -196,6 +196,9 @@ def unresolved_assets(world: Any, gpu: "GpuAssets") -> int:
                 _note_texture(gpu, part.texture, pending)
     for name in getattr(world, "materials", ()) or ():
         _note_texture(gpu, name, pending)
+    cover = getattr(world, "cover", None)
+    for name in cover.slot_names if cover is not None else ():
+        _note_texture(gpu, name, pending)
     return len(pending)
 
 

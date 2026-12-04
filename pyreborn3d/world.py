@@ -22,13 +22,14 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 from reborn_protocol.link3d import (CameraSelected, Connected, ControlObject, Disconnected, FieldOfView,
                                     GhostCreated, GhostDeleted, GhostUpdated, LoginStep, Rejected, RemoteCommand,
                                     TerrainChunkReceived, TextChannelMessage)
-from reborn_protocol.link3d.objects import (MOVETYPES, CameraState, GameObjectState, SkyState, SunState, TerrainBlockState,
-                                            WaterBlockState)
+from reborn_protocol.link3d.objects import (MOVETYPES, CameraState, GameObjectState, ReplicatorState, SkyState, SunState,
+                                            TerrainBlockState, WaterBlockState)
 from reborn_protocol.link3d.terrain import HEIGHT_UNITS_PER_METRE, TerrainChunk
 
 import math
 
 from . import sanitize
+from .cover import Cover
 from .sanitize import clean_text
 
 Vec3 = Tuple[float, float, float]
@@ -131,9 +132,23 @@ class Terrain:
     def __init__(self) -> None:
         self.present = False          # a TerrainBlock ghost exists
         self.name = ""
-        self.square_size = 0          # metres per square (0 until the block says)
+        self._square_size = 0         # metres per square (0 until the block says)
         self.chunks: Dict[Tuple[int, int], TerrainChunk] = {}
         self.dirty: Set[Tuple[int, int]] = set()
+        # Bumped by everything the ground answer of a point depends on: a chunk whose data changed and the square
+        # size (which also places the grid origin). The cover restarts when it moves; a chunk that arrives
+        # identical to the one held does not move it.
+        self.revision = 0
+
+    @property
+    def square_size(self) -> int:
+        return self._square_size
+
+    @square_size.setter
+    def square_size(self, value: int) -> None:
+        if value != self._square_size:
+            self._square_size = value
+            self.revision += 1
 
     @property
     def chunk_count(self) -> int:
@@ -145,6 +160,8 @@ class Terrain:
         return (-128.0 * self.square_size, -128.0 * self.square_size)
 
     def set_chunk(self, x: int, y: int, chunk: TerrainChunk) -> None:
+        if self.chunks.get((x, y)) != chunk:
+            self.revision += 1
         self.chunks[(x, y)] = chunk
         self.dirty.add((x, y))
 
@@ -184,6 +201,7 @@ class World:
         self.sun: Optional[SunState] = None
         self.sky: Optional[SkyState] = None
         self.water: Dict[int, WaterBlockState] = {}
+        self.cover = Cover()              # replicator ghosts (grass); see pyreborn3d.cover
         self.camera_index = -1            # the Camera ghost the server selected
         self.control_index = -1
         self.control_class = ""
@@ -307,6 +325,11 @@ class World:
         created = isinstance(ev, GhostCreated)
         cls, st = clean_text(ev.class_name, sanitize.NAME_MAX), ev.state
         self.class_by_ghost[ev.index] = cls
+        if isinstance(st, ReplicatorState):
+            if self.cover.update(ev.index, cls, st):
+                self._notify("cover", ev.index)
+        else:
+            self.cover.remove(ev.index)        # the index now holds another class
         if cls in ("GameObject", "Camera") and st is not None:
             obj = self.objects.get(ev.index)
             if obj is None or obj.class_name != cls:
@@ -347,6 +370,7 @@ class World:
         cls = self.class_by_ghost.pop(index, "")
         self.objects.pop(index, None)
         self.water.pop(index, None)
+        self.cover.remove(index)
         if index == self.control_index:
             self.control_index = -1
             self.control_class = ""
