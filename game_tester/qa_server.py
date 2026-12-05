@@ -251,6 +251,12 @@ def _prepare_world(name, source, config, content=None):
     (server / "accounts").mkdir(exist_ok=True)
     (server / "config").mkdir()
     (server / "config" / "serveroptions.txt").symlink_to(config)
+    # The version gate reads config/allowedversions.txt from the server root
+    # (pygserver allowed_versions_for); without the file every build is
+    # admitted. Copied, not linked: an RC edit must not reach the source.
+    allowed = source / "config" / "allowedversions.txt"
+    if allowed.is_file():
+        shutil.copyfile(allowed, server / "config" / "allowedversions.txt")
     levels = source / "world" if (source / "world").is_dir() else source
     (server / "world").symlink_to(levels, target_is_directory=True)
     root = Path(content).resolve() if content is not None else (

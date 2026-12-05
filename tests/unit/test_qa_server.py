@@ -712,3 +712,21 @@ def test_staged_world_carries_every_server_folder_of_its_source(tmp_path, monkey
     for name in qa.LINKED_DIRS:
         assert (staged / name).is_symlink()
     assert "scripts" in qa.COPIED_DIRS
+
+
+def test_staged_world_copies_allowedversions_only_when_the_source_has_one(tmp_path, monkeypatch):
+    (tmp_path / "state").mkdir()
+    monkeypatch.setenv("PYREBORN_QA_SERVERS_DIR", str(tmp_path / "state"))
+    config = tmp_path / "serveroptions.txt"
+    config.write_text("serverport = 1\n")
+    with_file = tmp_path / "with"
+    (with_file / "config").mkdir(parents=True)
+    (with_file / "world").mkdir()
+    (with_file / "config" / "allowedversions.txt").write_text("GNW03014\n")
+    staged = qa._prepare_world("with", with_file, config)
+    copy = staged / "config" / "allowedversions.txt"
+    assert copy.read_text() == "GNW03014\n" and not copy.is_symlink()
+    without = tmp_path / "without"
+    (without / "world").mkdir(parents=True)
+    staged = qa._prepare_world("without", without, config)
+    assert not (staged / "config" / "allowedversions.txt").exists()
