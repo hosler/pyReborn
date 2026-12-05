@@ -129,6 +129,28 @@ def model_matrix(position: Sequence[float], axis: Sequence[float], angle: float,
     return m
 
 
+def replica_rotation(turn_degrees: Sequence[float]) -> np.ndarray:
+    """The 3x3 turn of a shape replicator's copy: about z, then y, then x (``turn_degrees`` is x, y, z), each in
+    the engine's sense, as the reference places a copy (third-party/graal-client-repro/common/cpp/graal3dengine/
+    render/replicate.cpp: translation * rot z * rot y * rot x * scale)."""
+    tx, ty, tz = (math.radians(v) for v in turn_degrees)
+    return (axis_angle_matrix((0, 0, 1), tz) @ axis_angle_matrix((0, 1, 0), ty) @ axis_angle_matrix((1, 0, 0), tx))
+
+
+def replica_matrices(position: Sequence[float], turn_degrees: Sequence[float],
+                     scale: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """(model, normal matrix) of a replicator copy. A (0, 0, 0) scale is unit scale, as everywhere else."""
+    sx, sy, sz = scale
+    if sx == 0.0 and sy == 0.0 and sz == 0.0:
+        sx = sy = sz = 1.0
+    rot = replica_rotation(turn_degrees)
+    m = np.identity(4, dtype=np.float64)
+    m[:3, :3] = rot @ np.diag([sx, sy, sz])
+    m[:3, 3] = position
+    inv = [1.0 / v if abs(v) > 1e-6 else 1.0e6 for v in (sx, sy, sz)]
+    return m, rot @ np.diag(inv)
+
+
 def normal_matrix(axis: Sequence[float], angle: float, scale: Sequence[float]) -> np.ndarray:
     """Inverse transpose of the model's 3x3 (rotation * scale) without inverting: R * diag(1 / s)."""
     sx, sy, sz = scale

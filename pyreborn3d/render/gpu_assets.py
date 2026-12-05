@@ -64,6 +64,10 @@ class GpuAssets:
         self.textures: "OrderedDict[str, Tuple[moderngl.Texture, int]]" = OrderedDict()
         self.texture_bytes = 0
         self._failed_shapes: Set[str] = set()
+        #: Shape keys the replicators use (:attr:`pyreborn3d.cover.Cover.shape_keys`, at most a handful). They do not
+        #: count against MAX_SHAPES, so a replicator's shape never evicts a scene object's, and the object shapes
+        #: never evict theirs: both would refetch each other forever.
+        self.replica_keys: Set[str] = set()
         self._failed_textures: Set[str] = set()
         #: Called with the (bounded, sanitised) texture names of each shape that finishes loading; the
         #: app points it at the session so the names are requested from the server.
@@ -139,8 +143,13 @@ class GpuAssets:
             names = shape_texture_names(shape)
             if names:
                 self.texture_sink(names)    # a texture that lands later is found by the next frame's lookup
-        while len(self.shapes) > MAX_SHAPES:
-            self.shapes.popitem(last=False)[1].release()
+        self._evict_shapes()
+
+    def _evict_shapes(self) -> None:
+        """Drop the least recently used shapes until at most MAX_SHAPES are held, the replicators' not counted."""
+        held = [k for k in self.shapes if k not in self.replica_keys]
+        for k in held[:max(0, len(held) - MAX_SHAPES)]:
+            self.shapes.pop(k).release()
 
     def _add_texture(self, key: str, image: Optional[Image]) -> None:
         if image is None:

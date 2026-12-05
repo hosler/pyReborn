@@ -32,8 +32,8 @@ field takes all of it. Script GUI and image layers draw as one overlay above the
 (off unless the user allowed that server; ``--no-server-shaders`` forces off) draws objects with the shaders scripts assign (render/server_shaders.py).
 
 ``--grass-layout natural|reference`` (default natural): replicator grass is placed by the library exactly as the
-reference client documents it, on a regular grid per cell, with its dead spot (no cover while the control object is
-within about 4 m of the world origin); ``natural`` moves each piece by a small deterministic offset when it is drawn so
+reference client documents it, on a regular grid per cell, with its dead spot (no cover while the control object has
+|x| < 8 and |y| < 8 m, library replicate.py centre_cell); ``natural`` moves each piece by a small deterministic offset when it is drawn so
 the rows do not show, and grows cover at the origin too (a deliberate visual departure, see :mod:`pyreborn3d.cover`),
 ``reference`` draws the exact grid and keeps the dead spot.
 
@@ -164,7 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     shaders.add_argument("--server-shaders", dest="server_shaders", action="store_true", default=None,
                          help="draw objects with the GLSL shaders server scripts assign (translated and validated "
                               "first, then compiled by your GPU driver) for this run; without either flag the "
-                              "launcher's stored per-server choice applies (F4 in a game, or S in the launcher), "
+                              "launcher's stored per-server choice applies (Ctrl+F4 in a game, or S in the launcher), "
                               "and the default is off")
     shaders.add_argument("--no-server-shaders", dest="server_shaders", action="store_false",
                          help="never run server shaders in this run, whatever is stored for the server")
@@ -172,7 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="replicator grass: natural (default) moves each piece a little when drawn so the "
                         "reference's regular rows do not show, and grows cover at the world origin too; "
                         "reference draws the documented grid exactly and keeps the reference's dead spot "
-                        "(no cover within about 4 m of the origin)")
+                        "(no cover while |x| < 8 and |y| < 8 m around the origin)")
     p.add_argument("--no-listserver", action="store_true", help="launcher: do not ask the list server at start")
     p.add_argument("--local-port", type=int, default=None, help="launcher: the Local row's port (default 14950)")
     p.add_argument("--launcher-steps", metavar="STEPS", help="offscreen: script the launcher (see launcher_app.py)")

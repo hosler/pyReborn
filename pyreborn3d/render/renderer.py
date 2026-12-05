@@ -73,6 +73,8 @@ MAX_DRAW_CALLS = 2048     # shape parts plus boxes per frame, nearest objects fi
 FIGURES_FULL = 64         # nearest players drawn as the full figure; the rest are one slim box each
 OBJECT_TIME_BUDGET_S = 0.012   # wall time one frame's object pass may spend before it stops drawing more
 MAX_CHUNK_REBUILDS = 8
+MAX_REPLICA_DRAWS = 512     # replicator shape copies drawn per frame, nearest first (they share MAX_DRAW_CALLS and the object time budget)
+REPLICA_MATRIX_LIMIT = 8192  # copy transforms kept between frames (the cover holds at most MAX_SHAPE_ROWS)
 MATRIX_CACHE_LIMIT = 4096   # object transforms whose matrices are kept between frames
 MAX_VISIBLE_DISTANCE = 100000.0
 MAX_MATERIALS = 32
@@ -516,6 +518,9 @@ class Renderer:
         self._panel: Dict[str, Tuple[Tuple[str, ...], Any]] = {}
         self.triangles = 0
         self._matrix_cache: Dict[Tuple[float, ...], Any] = {}
+        self._replica_cache: Dict[Tuple[Any, ...], Any] = {}
+        self._objects_started = 0.0
+        self.replicas_drawn = 0
         self._part_look: Any = None            # the colour and texture flag last written to the shape program
         self.labels_drawn = 0
         self.depth_near = space.NEAR_PLANE      # the near plane of the last frame (see _depth_camera)
@@ -596,7 +601,9 @@ class Renderer:
         (asking for it here queues the file). Returns the placement work done."""
         own = world.own_position
         control = own if own is not None else (eye_xy[0], eye_xy[1], 0.0)
-        work = world.cover.step(control, world.terrain, lambda name: self.gpu.texture(name) is not None)
+        self.gpu.replica_keys = world.cover.shape_keys
+        work = world.cover.step(control, world.terrain, lambda name: self.gpu.texture(name) is not None,
+                                shape_loaded=lambda name: self.gpu.shape(name) is not None)
         self.grass.upload(world.cover)
         return work
 
@@ -678,6 +685,7 @@ class Renderer:
 
         self._draw_shadows(world, objects, vp)
         self._draw_objects(world, objects)
+        self._draw_replicas(world, eye)
         own = world.own_position
         self.grass.draw(world.cover, self.gpu.texture, self._light_uniforms(env, eye), space.gl_bytes(vp),
                         (own[0], own[1]) if own is not None else (float(eye[0]), float(eye[1])))
@@ -979,7 +987,7 @@ class Renderer:
         self.draw_calls = 0
         env = self.environment
         lit = 1.0 if (env.lit if env is not None else world.sun is not None) else 0.0
-        started = time.perf_counter()
+        started = self._objects_started = time.perf_counter()
         rows: List[Tuple[float, ...]] = []
         figures_ok = self._view.box_unit > 0 and MAX_DRAW_CALLS >= 2
         for obj in objects:
@@ -1032,6 +1040,41 @@ class Renderer:
             self.objects_drawn += 1
         if rows:
             self._draw_figures(rows)
+
+    def _draw_replicas(self, world: Any, eye: np.ndarray) -> None:
+        """The shape replicators' copies: the nearest MAX_REPLICA_DRAWS within OBJECT_CUT_DISTANCE of the eye,
+        through the ordinary shape draw, after the objects. They count in ``draw_calls`` and stop when the
+        object pass's call or time budget is spent, so the objects always win."""
+        self.replicas_drawn = 0
+        cover = world.cover
+        if not cover.shape_copies:
+            return
+        if time.perf_counter() - self._objects_started > OBJECT_TIME_BUDGET_S or self.draw_calls >= MAX_DRAW_CALLS:
+            return                    # the objects used the budget: no scan of the copies this frame
+        env = self.environment
+        lit = 1.0 if (env.lit if env is not None else world.sun is not None) else 0.0
+        for row in cover.nearest_shapes((float(eye[0]), float(eye[1])), MAX_REPLICA_DRAWS, OBJECT_CUT_DISTANCE):
+            if time.perf_counter() - self._objects_started > OBJECT_TIME_BUDGET_S or self.draw_calls >= MAX_DRAW_CALLS:
+                break
+            shape = self.gpu.shape(row[0])
+            if shape is None or self.draw_calls + len(shape.parts) > MAX_DRAW_CALLS:
+                continue
+            mats = self._replica_matrices(row)
+            self._draw_shape(shape, mats[0], mats[1], lit, mats[2], mats[3])
+            self.draw_calls += len(shape.parts)
+            self.shapes_drawn += 1
+            self.replicas_drawn += 1
+
+    def _replica_matrices(self, row: Tuple[Any, ...]) -> Tuple[np.ndarray, np.ndarray, bytes, bytes]:
+        """(model, normal matrix, their GL bytes) of one copy row; kept by row (rows are immutable and static)."""
+        hit = self._replica_cache.get(row)
+        if hit is None:
+            model, normal = space.replica_matrices(row[1:4], row[4:7], row[7:10])
+            hit = (model, normal, space.gl_bytes(model), space.gl_bytes(normal))
+            if len(self._replica_cache) >= REPLICA_MATRIX_LIMIT:
+                self._replica_cache.clear()
+            self._replica_cache[row] = hit
+        return hit
 
     def _draw_shape_server(self, shape: Any, program: ServerProgram, model: np.ndarray, normal: np.ndarray,
                            lit: float) -> None:

@@ -48,10 +48,10 @@ def flat_terrain(height_units=0, square_size=8, holes=(), chunks=((0, 0), (1, 0)
     return t
 
 
-def settle(cover, terrain, control, loaded=lambda n: True, steps=40, t0=0.0):
+def settle(cover, terrain, control, loaded=lambda n: True, steps=40, t0=0.0, shape_loaded=None):
     now = t0
     for _ in range(steps):
-        cover.step(control, terrain, loaded, now)
+        cover.step(control, terrain, loaded, now, shape_loaded=shape_loaded)
         now += 1.0
     return now
 
@@ -87,7 +87,7 @@ def test_a_ghost_index_that_becomes_another_class_leaves_the_cover():
     assert w.cover.replicators == 0
 
 
-def test_shape_replicators_are_held_and_counted_but_never_placed():
+def test_shape_replicators_place_copies_beside_the_grass():
     w = World()
     w.apply(GhostCreated(1, 4, SHAPES, grass_state(shape_files="bush.3ds")))
     w.apply(GhostCreated(2, 4, GRASS, grass_state()))
@@ -95,8 +95,9 @@ def test_shape_replicators_are_held_and_counted_but_never_placed():
     assert w.cover.slot_names == ["tuft.png"]        # the shape file is not a texture request
     t = standing_terrain()
     settle(w.cover, t, (30.0, 30.0, 1.0))
-    assert w.cover.instances > 0 and w.cover.drawn == w.cover.instances      # only the grass ghost placed anything
-    assert "1 shape ghosts not drawn" in w.cover.hud_line()
+    assert w.cover.drawn > 0 and w.cover.shape_copies > 0                   # grass rows and shape copies both held
+    assert w.cover.instances == w.cover.drawn + w.cover.shape_copies        # the placers hold exactly what is drawn
+    assert "1 shape ghosts (%d copies)" % w.cover.shape_copies in w.cover.hud_line()
 
 
 # -- texture gating ------------------------------------------------------------------------------------
@@ -508,7 +509,8 @@ def test_a_live_grass_ghost_recreated_as_a_shape_ghost_leaves_the_cover_and_noth
     assert w.cover.drawn > 0 and w.cover.bad_ghosts == 0
     w.apply(GhostCreated(5, 4, SHAPES, grass_state(shape_files="a.png")))       # same index, new class, no delete
     for i in range(50):
-        w.cover.step((30.0, 30.0, 1.0), w.terrain, lambda n: True, now + i)     # used to raise on every frame
+        w.cover.step((30.0, 30.0, 1.0), w.terrain, lambda n: True, now + i,       # used to raise on every frame
+                     shape_loaded=lambda n: False)
     assert w.cover.bad_ghosts == 0 and w.cover.shape_replicators == 1
     assert w.cover.instances == len(w.cover.rows(1)) == w.cover.drawn > 0       # only the other ghost holds pieces
     assert sorted(w.cover.rows(1)) == sorted(other)                             # and it went on undisturbed
@@ -567,13 +569,14 @@ def test_a_ghost_that_renames_its_textures_is_read_again_under_the_new_slots():
 def test_slot_store_reuses_freed_chunks_and_draws_only_up_to_the_high_chunk():
     st = SlotStore()
     row = [1.0, 2.0, 3.0, 1.0, 1.0, 0.0, 20.0]
-    st.put((1, 0, 0), array_of(row * (CHUNK + 3)))                   # two chunks
-    st.put((1, 1, 0), array_of(row * 2))                              # one more
-    assert st.used == CHUNK + 5 and st.high == 3
+    assert CHUNK == 1                                                # one row a chunk: no padding in a cell's tail
+    st.put((1, 0, 0), array_of(row * 4))                              # chunks 0-3
+    st.put((1, 1, 0), array_of(row * 2))                              # chunks 4-5
+    assert st.used == 6 and st.high == 6
     st.drop((1, 0, 0))
-    assert st.used == 2 and st.high == 3                            # the live cell still sits in chunk 2
-    st.put((1, 2, 0), array_of(row * 5))                              # takes the lowest free chunk
-    assert st.cells[(1, 2, 0)][0] == [0] and st.high == 3
+    assert st.used == 2 and st.high == 6                            # the live cell still sits in chunks 4-5
+    st.put((1, 2, 0), array_of(row * 5))                              # takes the lowest free chunks first
+    assert st.cells[(1, 2, 0)][0] == [0, 1, 2, 3, 6] and st.high == 7
     st.drop((1, 1, 0))
     st.drop((1, 2, 0))
     assert st.used == 0 and st.high == 0                            # everything free: nothing to draw
@@ -594,11 +597,13 @@ def test_nothing_assumes_a_low_piece_count_a_dense_cover_fills_and_is_applied_by
     assert c.max_apply_s < 0.05 and c.bad_ghosts == 0
 
 
-def test_a_shape_ghost_never_enters_the_stepped_set():
+def test_a_shape_ghost_enters_the_stepped_set_only_once_a_shape_is_loaded():
     c, t = Cover(), standing_terrain()
     c.update(1, SHAPES, grass_state(shape_files="bush.3ds"))
-    settle(c, t, (30.0, 30.0, 1.0), steps=20)
+    settle(c, t, (30.0, 30.0, 1.0), loaded=lambda n: False, steps=20)
     assert c.instances == 0 and c.last_work == 0 and len(c._set) == 0
+    settle(c, t, (30.0, 30.0, 1.0), loaded=lambda n: n == "bush.3ds", steps=40, t0=100.0)
+    assert len(c._shape_set) == 1 and len(c._set) == 0 and c.shape_copies > 0 and c.drawn == 0
 
 
 # -- session requests ----------------------------------------------------------------------------------
@@ -808,6 +813,8 @@ def test_cover_rows_on_the_simulated_gpu_equal_all_pieces_of_all_current_cells_o
     def expected():
         cov, out = w.cover, {}
         for idx in cov._live:
+            if cov._reps[idx][0] == SHAPES:
+                continue                       # shape copies are not rows of a slot store
             slots = cov._slots_of.get(idx, [])
             fade = max(1, min(cover_mod.MAX_RADIUS, int(cov._reps[idx][1].radius))) * CELL + CELL / 2.0
             for items in cov._set.cells(idx).values():
@@ -859,3 +866,420 @@ def test_cover_rows_on_the_simulated_gpu_equal_all_pieces_of_all_current_cells_o
             checks += 1
             nonempty += bool(held)
     assert checks > 2000 and nonempty > 1000 and w.cover.bad_ghosts == 0 and w.cover.restarts > 0
+
+
+# -- shape replicators: placed copies drawn through the shape path -------------------------------------------------
+
+def shape_state(**kw):
+    base = dict(shape_files="bush.3ds", radius=2, min_objects=6, max_objects=6, offset_z=0.5,
+                rotate_min=(0.0, 0.0, 0.0), rotate_max=(0.0, 0.0, 90.0))
+    base.update(kw)
+    return grass_state(**base)
+
+
+def test_shape_row_refuses_a_non_finite_position_and_tames_hostile_turns_and_sizes():
+    from reborn_protocol.link3d.replicate import ShapeInstance
+    from pyreborn3d.cover import MAX_SHAPE_SCALE, shape_row
+    nan, inf = float("nan"), float("inf")
+    assert shape_row(ShapeInstance(nan, 0.0, 0.0, "a.3ds", 0, (0, 0, 0), (1, 1, 1))) is None
+    assert shape_row(ShapeInstance(0.0, inf, 0.0, "a.3ds", 0, (0, 0, 0), (1, 1, 1))) is None
+    row = shape_row(ShapeInstance(1.0, 2.0, 3.0, "a.3ds", 0, (nan, 5.0, inf), (1e6, -1e9, 2.0)))
+    assert row == ("a.3ds", 1.0, 2.0, 3.0, 0.0, 5.0, 0.0, MAX_SHAPE_SCALE, -MAX_SHAPE_SCALE, 2.0)
+    row = shape_row(ShapeInstance(1.0, 2.0, 3.0, "a.3ds", 0, (0, 0, 0), (nan, 1.0, 1.0)))
+    assert row[7:] == (0.0, 0.0, 0.0)                 # one bad axis: the unit-scale marker, not a half-bad scale
+
+
+def test_a_shape_ghost_places_copies_of_its_named_shape_on_the_ground_once_the_shape_is_loaded():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state())
+    settle(c, t, (30.0, 30.0, 1.0), shape_loaded=lambda n: False)
+    assert c.shape_copies == 0 and c.nearest_shapes((30.0, 30.0), 100, 1000.0) == []     # nothing loaded, no work
+    settle(c, t, (30.0, 30.0, 1.0), shape_loaded=lambda n: n == "bush.3ds", t0=100.0)
+    rows = c.nearest_shapes((30.0, 30.0), 10 ** 6, 10 ** 6)
+    assert len(rows) == c.shape_copies > 0 and c.instances == c.shape_copies and c.drawn == 0
+    assert all(r[0] == "bush.3ds" and abs(r[3] - 1.5) < 1e-9 for r in rows)             # ground 1 m + offset_z 0.5
+    assert all(abs(r[1] - 30.0) <= 8.0 * (2 + 1) and abs(r[2] - 30.0) <= 8.0 * (2 + 1) for r in rows)   # radius 2 block
+    assert all(0.0 <= r[6] <= 90.0 for r in rows) and len({r[6] for r in rows}) > 1      # the drawn turn about z
+
+
+def test_only_loaded_names_of_the_list_are_placed_and_the_list_is_capped_and_cleaned():
+    asked = set()
+
+    def loaded(n):
+        asked.add(n)
+        return n == "a.3ds"
+    c, t = Cover(), standing_terrain()
+    names = ["a.3ds", "../evil.3ds", "b.3ds"] + ["x%d.3ds" % i for i in range(200)]
+    c.update(1, SHAPES, shape_state(shape_files=",".join(names), min_objects=10, max_objects=10))
+    settle(c, t, (30.0, 30.0, 1.0), shape_loaded=loaded)
+    rows = c.nearest_shapes((30.0, 30.0), 10 ** 6, 10 ** 6)
+    assert rows and {r[0] for r in rows} == {"a.3ds"}
+    assert "../evil.3ds" not in asked and "_" not in asked                       # a bad name is never looked up
+    assert len(asked) <= cover_mod.MAX_SHAPE_NAMES                               # and a long list is cut off
+
+
+def test_shape_copies_held_are_capped_whatever_the_ghost_asks_for():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(radius=40, min_objects=20, max_objects=20))      # 81 x 81 cells of 20: far over the cap
+    now = 0.0
+    for _ in range(400):
+        c.step((0.0, 0.0, 1.0), t, lambda n: True, now)
+        now += 1.0
+        assert c.shape_copies <= cover_mod.MAX_SHAPE_ROWS
+    assert c.shape_copies > 0 and c.instances == c.shape_copies          # the library is the one place the cap applies
+    assert len(c.nearest_shapes((0.0, 0.0), 10 ** 6, 10 ** 6)) == c.shape_copies
+
+
+def test_nearest_shapes_are_nearest_first_limited_and_cut_by_distance():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(radius=4))
+    settle(c, t, (30.0, 30.0, 1.0))
+    rows = c.nearest_shapes((30.0, 30.0), 10 ** 6, 10 ** 6)
+    d = [math.hypot(r[1] - 30.0, r[2] - 30.0) for r in rows]
+    assert d == sorted(d) and len(rows) > 12
+    assert c.nearest_shapes((30.0, 30.0), 5, 10 ** 6) == rows[:5]
+    near = c.nearest_shapes((30.0, 30.0), 10 ** 6, 10.0)
+    assert 0 < len(near) < len(rows) and all(math.hypot(r[1] - 30.0, r[2] - 30.0) <= 10.0 for r in near)
+    assert c.nearest_shapes((float("nan"), 0.0), 10, 10.0) == [] and c.nearest_shapes((30.0, 30.0), 0, 10.0) == []
+
+
+def test_removing_or_reclassing_a_shape_ghost_drops_its_copies():
+    w = World()
+    w.terrain = standing_terrain()
+    w.apply(GhostCreated(3, 4, SHAPES, shape_state()))
+    settle(w.cover, w.terrain, (30.0, 30.0, 1.0))
+    assert w.cover.shape_copies > 0
+    w.apply(GhostDeleted(3))
+    assert w.cover.shape_copies == 0 and w.cover.nearest_shapes((30.0, 30.0), 100, 1000.0) == []
+    w.apply(GhostCreated(3, 4, SHAPES, shape_state()))
+    settle(w.cover, w.terrain, (30.0, 30.0, 1.0), t0=500.0)
+    assert w.cover.shape_copies > 0
+    w.apply(GhostCreated(3, 4, "Sun", None))                          # the index holds another class now
+    assert w.cover.shape_copies == 0 and w.cover.shape_replicators == 0
+
+
+def test_a_hostile_shape_ghost_cannot_put_a_non_finite_or_huge_copy_in_the_rows():
+    c, t = Cover(), standing_terrain()
+    nan = float("nan")
+    c.update(1, SHAPES, shape_state(scale_min=(1e6, 1e6, 1e6), scale_max=(1e9, 1e9, 1e9),
+                                    rotate_min=(nan, -1e30, 0.0), rotate_max=(1e30, nan, 1e9), offset_z=1e30))
+    settle(c, t, (30.0, 30.0, 1.0))
+    assert c.bad_ghosts == 0
+    for r in c.nearest_shapes((30.0, 30.0), 10 ** 6, 10 ** 6):
+        assert all(math.isfinite(v) for v in r[1:])
+        assert all(abs(v) <= cover_mod.MAX_SHAPE_SCALE for v in r[7:])
+
+
+def test_a_fresh_fill_draws_exactly_the_pieces_it_holds_no_padding_rows():
+    """Before 2026-12-04 each cell's tail was padded to 8 rows: nine pieces a cell drew 16 instances (+78 %)."""
+    c, t = Cover(), standing_terrain()
+    c.update(1, GRASS, grass_state(radius=4, min_objects=9, max_objects=9))
+    settle(c, t, (30.0, 30.0, 1.0), steps=120)
+    st = c.slots[0]
+    assert st.used > 0 and st.high * CHUNK == st.used
+
+
+def test_replica_rotation_is_z_then_y_then_x_in_the_engines_sense():
+    np = pytest.importorskip("numpy")
+    from pyreborn3d.render import space
+    r = space.replica_rotation((10.0, 20.0, 30.0))
+    want = (space.axis_angle_matrix((0, 0, 1), math.radians(30)) @ space.axis_angle_matrix((0, 1, 0), math.radians(20))
+            @ space.axis_angle_matrix((1, 0, 0), math.radians(10)))
+    assert np.allclose(r, want)
+    swapped = (space.axis_angle_matrix((1, 0, 0), math.radians(10)) @ space.axis_angle_matrix((0, 1, 0), math.radians(20))
+               @ space.axis_angle_matrix((0, 0, 1), math.radians(30)))
+    assert not np.allclose(r, swapped)                                          # the order matters
+    assert np.allclose(space.replica_rotation((0.0, 0.0, 90.0)) @ np.array([0.0, 1.0, 0.0]), (1.0, 0.0, 0.0), atol=1e-9)
+    model, normal = space.replica_matrices((1.0, 2.0, 3.0), (0, 0, 0), (0.0, 0.0, 0.0))     # (0, 0, 0): unit scale
+    assert np.allclose(model, np.array([[1, 0, 0, 1], [0, 1, 0, 2], [0, 0, 1, 3], [0, 0, 0, 1]], dtype=float))
+    model, normal = space.replica_matrices((0, 0, 0), (0, 0, 0), (2.0, 4.0, 8.0))
+    assert np.allclose(np.diag(model)[:3], (2, 4, 8)) and np.allclose(np.diag(normal), (0.5, 0.25, 0.125))
+
+
+def _cube_shape(r):
+    import numpy as np
+    from pyreborn3d.render.gpu_assets import ShapeGL, ShapePart
+    from pyreborn3d.render.shapes import box_mesh
+    verts, idx = box_mesh(2.0)
+    part = ShapePart(r.ctx, r.shape_prog, verts[:, :3], verts[:, 3:6], np.zeros((len(verts), 2), dtype=np.float32),
+                     idx, (0.9, 0.1, 0.1), "")
+    return ShapeGL([part], ((-1, -1, -1), (1, 1, 1)))
+
+
+def test_offscreen_render_draws_shape_replicator_copies_under_the_shared_budget(monkeypatch):
+    _gl_modules()
+    import numpy as np
+    from pyreborn3d.render import renderer as R, space
+    from pyreborn3d.render.renderer import OffscreenTarget, Renderer
+    ctx = _egl_context()
+    r = Renderer(ctx)
+    r.gpu.store = SimpleNamespace(want=lambda *a: None, take=lambda: None, close=lambda: None)
+    r.gpu.shapes["bush.3ds"] = _cube_shape(r)
+    target = OffscreenTarget(ctx, (160, 120), samples=1)
+    try:
+        w = World()
+        w.terrain = standing_terrain()
+        r.update_terrain(w.terrain, (30.0, 30.0))
+        cam = space.Camera(position=(30.0, 14.0, 3.0), yaw=0.0, pitch=-0.2, fov_degrees=90.0)
+
+        def frame():
+            for _ in range(8):
+                r.update_cover(w, (30.0, 22.0))
+            r.render(w, cam, (160, 120), target.draw_target)
+            return np.frombuffer(target.read_rgb(), dtype=np.uint8).reshape(120, 160, 3).copy()
+
+        bare = frame()
+        assert r.replicas_drawn == 0
+        w.apply(GhostCreated(1, 4, SHAPES, shape_state(radius=3, min_objects=8, max_objects=8,
+                                                      rotate_max=(0.0, 0.0, 0.0))))
+        with_cover = frame()
+        assert w.cover.shape_copies > 0 and r.replicas_drawn > 0
+        assert r.draw_calls >= r.replicas_drawn and r.shapes_drawn >= r.replicas_drawn
+        wc = with_cover.astype(int)
+        red = (wc[..., 0] > 30) & (wc[..., 0] > 3 * wc[..., 1]) & (wc[..., 0] > 3 * wc[..., 2])      # unlit: a dark red
+        assert red.sum() > 50 and (bare != with_cover).any()                 # cubes show on the screen
+        monkeypatch.setattr(R, "MAX_DRAW_CALLS", 0)                          # the objects' budget is spent: none drawn
+        frame()
+        assert r.replicas_drawn == 0
+        monkeypatch.setattr(R, "MAX_DRAW_CALLS", 2048)
+        monkeypatch.setattr(R, "MAX_REPLICA_DRAWS", 3)
+        frame()
+        assert r.replicas_drawn == 3
+        w.apply(GhostDeleted(1))
+        monkeypatch.setattr(R, "MAX_REPLICA_DRAWS", 512)
+        frame()
+        assert r.replicas_drawn == 0
+    finally:
+        target.release()
+        r.release()
+
+
+# -- review fixes: the shape set's cap, the grass's share, the shape-name cap, the nearest cache, the free list -------
+
+def _near_count(c, x, y, dist=20.0):
+    return len(c.nearest_shapes((x, y), 10 ** 6, dist))
+
+
+def test_a_walking_player_keeps_the_nearest_copies_when_the_cap_is_hit():
+    """One honest ghost (radius 10, 20 a cell: 8820 copies) is over the 4096 cap. The held copies follow the player."""
+    def shape20():
+        return shape_state(radius=10, min_objects=20, max_objects=20, offset_z=0.0)
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape20())
+    fresh, t2 = Cover(), standing_terrain()
+    fresh.update(1, SHAPES, shape20())
+    settle(fresh, t2, (0.0, 0.0, 1.0), steps=60)
+    want = _near_count(fresh, 0.0, 0.0)
+    assert want > 300
+    now, x, counts = 0.0, -100.0, []
+    for _ in range(60):
+        c.step((x, 0.0, 1.0), t, lambda n: True, now)
+        now += 1
+    while x < 100.0:
+        x += 0.5
+        for _ in range(3):
+            c.step((x, 0.0, 1.0), t, lambda n: True, now)
+            now += 1
+        if x % 20 == 0:
+            counts.append(_near_count(c, x, 0.0))
+            assert c.shape_copies <= cover_mod.MAX_SHAPE_ROWS
+    assert min(counts) >= 0.9 * want, (counts, want)         # was 394, 49, 0 as the player left the first cells behind
+    c2, t3 = Cover(), standing_terrain()
+    c2.update(1, SHAPES, shape_state(radius=40, min_objects=20, max_objects=20, offset_z=0.0))   # block far wider than the cap
+    jumps = []
+    for jx in (-100.0, -30.0, 40.0):                         # 70 m a stop: the cells held before are still in the block
+        settle(c2, t3, (jx, 0.0, 1.0), steps=60, t0=1000.0 * (len(jumps) + 1))
+        jumps.append(_near_count(c2, jx, 0.0))
+    assert min(jumps) >= 0.9 * want, (jumps, want)
+
+
+def test_shape_copies_do_not_take_the_grass_share_of_the_library_total():
+    def drawn(shape_on):
+        c, t = Cover(), standing_terrain()
+        if shape_on:
+            c.update(1, SHAPES, shape_state(radius=64, min_objects=20, max_objects=20,
+                                            box_min=(-10000, -10000, -100), box_max=(10000, 10000, 100)))
+        c.update(2, GRASS, grass_state(radius=12, min_objects=40, max_objects=40))
+        settle(c, t, (30.0, 30.0, 1.0), steps=1500)
+        return c.drawn, c.shape_copies
+    alone, _ = drawn(False)
+    beside, copies = drawn(True)
+    assert copies > 3000 and alone > 10000
+    assert beside == alone                                    # the hostile shape ghost takes none of the grass's room
+
+
+def test_a_shape_ghost_cannot_slow_the_grass_filling_below_its_share():
+    """Grass steps first with the budget less the shapes' reserve: slower than alone, never starved."""
+    def first_steps(shape_on):
+        c, t = Cover(), standing_terrain()
+        if shape_on:
+            c.update(1, SHAPES, shape_state(radius=40, min_objects=20, max_objects=20))
+        c.update(2, GRASS, grass_state(radius=8, min_objects=30, max_objects=30))
+        out = []
+        for i in range(25):
+            c.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))
+            out.append(c.drawn)
+        return out
+    with_shapes, alone = first_steps(True), first_steps(False)
+    assert with_shapes[-1] >= 0.4 * alone[-1] > 0 and with_shapes == sorted(with_shapes) and with_shapes[-1] > with_shapes[5]
+
+
+def test_replicators_name_at_most_eight_shapes_over_all_ghosts_and_never_ask_for_the_rest():
+    asked = set()
+
+    def loaded(n):
+        asked.add(n)
+        return True
+    c, t = Cover(), standing_terrain()
+    for g in range(3):
+        c.update(g + 1, SHAPES, shape_state(shape_files=",".join("s%d_%d.3ds" % (g, i) for i in range(30)), seed=g))
+    settle(c, t, (30.0, 30.0, 1.0), shape_loaded=loaded)
+    assert len(asked) <= cover_mod.MAX_REPLICA_SHAPES == 8
+    assert asked <= {"s0_%d.3ds" % i for i in range(8)} and c.shape_keys == {n.lower() for n in asked} | c.shape_keys
+    assert len(c.shape_keys) == 8 and c.shape_names_refused == 90 - 8
+    c.remove(1)                                              # a released name makes room for another ghost's
+    assert c.shape_keys == {"s1_%d.3ds" % i for i in range(8)} and c.shape_names_refused == 60 - 8
+
+
+def test_the_renderers_shape_store_keeps_replicator_shapes_apart_from_object_shapes(monkeypatch):
+    _gl_modules()
+    from pyreborn3d.render import gpu_assets as G
+    monkeypatch.setattr(G, "ShapePart", lambda *a: SimpleNamespace(release=lambda: None))
+    monkeypatch.setattr(G, "shape_texture_names", lambda shape: [])
+    released = []
+    gpu = G.GpuAssets.__new__(G.GpuAssets)
+    gpu.ctx = gpu.prog = None
+    gpu.shapes = G.OrderedDict()
+    gpu._failed_shapes, gpu.texture_sink, gpu.replica_keys = set(), None, {"r0.3ds", "r1.3ds"}
+
+    def shape_with(name):
+        part = SimpleNamespace(positions=0, normals=0, uvs=0, indices=0, material=0)
+        return SimpleNamespace(parts=[part], materials=[SimpleNamespace(color=(1, 1, 1), texture="")],
+                               bounds_min=0, bounds_max=0, name=name)
+    monkeypatch.setattr(G.ShapeGL, "release", lambda self: released.append(1))
+    for key in ("r0.3ds", "r1.3ds"):
+        gpu._add_shape(key, shape_with(key))
+    for i in range(G.MAX_SHAPES):                                 # a full scene of object shapes
+        gpu._add_shape("o%d.3ds" % i, shape_with(i))
+    assert "r0.3ds" in gpu.shapes and "r1.3ds" in gpu.shapes and len(gpu.shapes) == G.MAX_SHAPES + 2 and not released
+    gpu._add_shape("extra.3ds", shape_with("x"))                  # the LRU object shape goes, not a replicator's
+    assert "o0.3ds" not in gpu.shapes and "r0.3ds" in gpu.shapes and len(released) == 1
+    assert len(gpu.shapes) == G.MAX_SHAPES + 2
+
+
+def test_nearest_shapes_is_cached_in_a_cell_and_not_scanned_when_the_budget_is_spent(monkeypatch):
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(radius=4))
+    settle(c, t, (30.0, 30.0, 1.0))
+    first = c.nearest_shapes((30.0, 30.0), 50, 1000.0)
+    assert c.nearest_shapes((31.0, 30.5), 50, 1000.0) is first           # same cell, nothing changed: no rescan
+    assert c.nearest_shapes((30.0 + 2 * CELL, 30.0), 50, 1000.0) is not first
+    c.remove(1)
+    assert c.nearest_shapes((30.0, 30.0), 50, 1000.0) == []              # a change invalidates it
+    _gl_modules()
+    from pyreborn3d.render import renderer as R
+    r = R.Renderer.__new__(R.Renderer)
+    r.replicas_drawn, r.draw_calls, r._objects_started = 0, R.MAX_DRAW_CALLS, 0.0
+    called = []
+    world = SimpleNamespace(cover=SimpleNamespace(shape_copies=5, nearest_shapes=lambda *a: called.append(a) or []))
+    r._draw_replicas(world, [0.0, 0.0, 0.0])
+    assert called == []                                                   # the budget check comes before the scan
+
+
+def test_dropping_every_row_of_a_big_store_leaves_no_stale_free_list():
+    import time
+    st = SlotStore()
+    row = array_of([1.0, 2.0, 3.0, 1.0, 1.0, 0.0, 20.0])
+    for i in range(2000):
+        st.put((1, i, 0), array_of(list(row) * 10))
+    for i in range(2000):
+        st.drop((1, i, 0))
+    assert st.high == 0 and st.used == 0
+    assert st._free == [] and st._free_set == set()
+    began = time.perf_counter()
+    st.put((2, 0, 0), array_of(list(row) * 10))
+    assert time.perf_counter() - began < 0.05 and st.cells[(2, 0, 0)][0] == list(range(10))
+
+
+def _both_kinds():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(radius=40, min_objects=20, max_objects=20))
+    c.update(2, GRASS, grass_state(radius=12, min_objects=40, max_objects=40))
+    return c, t
+
+
+def test_a_step_with_both_kinds_never_costs_more_than_its_budget():
+    c, t = _both_kinds()
+    for i in range(400):
+        budget = cover_mod.STEP_BUDGET if c._filling else cover_mod.STEADY_BUDGET
+        c.step((30.0 + (i % 7) * 9.0, 30.0, 1.0), t, lambda n: True, float(i))
+        assert c.last_work <= budget, (i, c.last_work, budget)
+
+
+def test_neither_kind_is_starved_when_the_budget_fits_only_one_step():
+    c, t = _both_kinds()
+    seen = []
+    for i in range(3):
+        c.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))          # both go live
+    start = (c.drawn, c.shape_copies)
+    for i in range(3, 61):
+        c._filling = False                                  # the steady budget: the library's minimum step is all of it
+        c.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))
+        assert c.last_work <= cover_mod.STEADY_BUDGET
+        if i in (20, 60):
+            seen.append((c.drawn, c.shape_copies))
+    assert seen[0][0] > start[0] and seen[0][1] > start[1]   # both kinds made progress on the steady budget
+    assert seen[1][0] > seen[0][0] and seen[1][1] > seen[0][1]    # and both keep going
+
+
+def test_names_that_can_never_load_do_not_take_one_of_the_eight_places():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(shape_files=",".join("a%d.png" % i for i in range(12)) + ",c.txt,../x.3ds"))
+    assert c.shape_keys == set() and c.shape_names_refused == 13          # no shape extension, a path: refused at once
+    c.update(2, SHAPES, shape_state(shape_files="bush.3ds, Rock.DTS", seed=2))
+    assert c.shape_keys == {"bush.3ds", "rock.dts"}
+    asked = set()
+    settle(c, t, (30.0, 30.0, 1.0), shape_loaded=lambda n: asked.add(n) or True)
+    assert asked == {"bush.3ds", "Rock.DTS"} and c.shape_copies > 0
+
+
+def test_both_kinds_progress_in_every_frame_while_both_are_filling():
+    """With a budget that fits both (the filling one), neither kind skips a frame: the shapes' reserve is real."""
+    c, t = _both_kinds()
+    for i in range(3):                                            # the first frames include the terrain's one restart
+        c.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))
+    last = (c.drawn, c.shape_copies)
+    for i in range(3, 14):
+        c.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))
+        now = (c.drawn, c.shape_copies)
+        assert now[0] > last[0] and now[1] > last[1], (i, last, now)
+        last = now
+
+
+def test_an_idle_kind_gives_its_reserve_to_the_busy_one():
+    t = standing_terrain()
+    alone = Cover()
+    alone.update(2, GRASS, grass_state(radius=30, min_objects=100, max_objects=100))
+    beside = Cover()
+    beside.update(1, SHAPES, shape_state(radius=1, min_objects=1, max_objects=1))
+    settle(beside, t, (30.0, 30.0, 1.0), steps=20)                       # the shape ghost has finished
+    assert beside._shapes_done
+    beside.update(2, GRASS, grass_state(radius=30, min_objects=100, max_objects=100))
+    a, b = [], []
+    for i in range(10):
+        alone.step((30.0, 30.0, 1.0), t, lambda n: True, float(i))
+        beside.step((30.0, 30.0, 1.0), t, lambda n: True, 100.0 + i)
+        a.append(alone.last_work)
+        b.append(beside.last_work)
+    assert min(b[1:]) >= 0.9 * min(a[1:]) > 0, (a, b)         # was half: the reserve went unused
+
+
+def test_removing_the_last_ghost_of_a_kind_returns_the_budget_to_steady():
+    c, t = Cover(), standing_terrain()
+    c.update(1, SHAPES, shape_state(radius=30, min_objects=20, max_objects=20))
+    c.update(2, GRASS, grass_state(radius=4))
+    c.step((30.0, 30.0, 1.0), t, lambda n: True, 0.0)
+    assert not c._shapes_done                                  # the shape ghost is still filling
+    c.remove(1)
+    settle(c, t, (30.0, 30.0, 1.0), steps=200, t0=1.0)
+    assert c._shapes_done and c._filling is False

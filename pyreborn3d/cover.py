@@ -5,8 +5,14 @@ instances a little at a time (:class:`~reborn_protocol.link3d.replicate.CoverSet
 accepted ghosts, steps the set once per frame against the terrain, and keeps the instances as flat float rows
 per texture slot for the renderer to upload (:mod:`pyreborn3d.render.grass`).
 
-* Only the grass classes are drawn. A shape replicator is held and counted (``shape_replicators``) but never
-  placed: the renderer has no instanced shape draw. A ghost index that changes class loses its old entry first.
+* Both kinds are placed. Grass becomes rows in the slot stores (instanced cards, see below). A shape replicator
+  becomes a tuple of sanitised copies per cell (:data:`MAX_SHAPE_ROWS` held over all ghosts, in a set of their own so
+  they never take the grass's share of the library total, the cells nearest the control object kept; at most
+  :data:`MAX_SHAPE_NAMES` names read from a ghost's list, a copy's scale clamped to :data:`MAX_SHAPE_SCALE`),
+  which the renderer draws through the ordinary shape path, nearest first (:meth:`Cover.nearest_shapes`). Both
+  kinds share the one library work budget per step. A ghost index that changes class loses its old entry first.
+  Placement follows third-party/graal-client-repro/common/cpp/graal3dengine/render/replicate.cpp (the library
+  port of it); the turn and scale of a copy are applied by the renderer.
 * Limits (the server is untrusted): at most :data:`MAX_REPLICATORS` ghosts, :data:`MAX_COVER_TEXTURES`
   distinct textures over all of them, :data:`MAX_NAMES` names read from one ghost, the library's own
   instance total, and one bounded ``CoverSet.step`` per frame. A ghost whose textures are not loaded is not
@@ -24,7 +30,7 @@ per texture slot for the renderer to upload (:mod:`pyreborn3d.render.grass`).
   visual departure, the rows put into the slot stores move each grass piece by a deterministic pseudo-random
   offset (:func:`jitter_piece`) and take the height at the moved point from the same ground callback; the
   library's instances, the counts and the HUD numbers are untouched. The natural layout also turns off the reference
-  client's dead spot (no cover at all while the control object's centre cell is the origin cell, about 4 m around the
+  client's dead spot (no cover at all while the control object's centre cell is the origin cell: |x| < 8 and |y| < 8 m, the square around the
   world origin, where a derived world spawns the player): ``CoverSet(origin_dead_spot=False)``. ``Cover.natural_layout =
   False`` (the ``--grass-layout reference`` flag) draws the documented grid exactly and keeps the dead spot.
 * The terrain restarts the cover when it changed (``Terrain.revision``), and only once chunks have been quiet
@@ -44,12 +50,18 @@ from reborn_protocol.link3d.replicate import (CELL, DEFAULT_STEP_BUDGET, MAX_RAD
                                               split_names)
 
 from . import sanitize
+from .collide import shape_key
 
 GRASS_CLASSES = ("DynamicGrassReplicator", "DynamicGrass")
 SHAPE_CLASS = "DynamicShapeReplicator"
 MAX_REPLICATORS = 32
 MAX_COVER_TEXTURES = 8
-MAX_NAMES = 8                  # names read from one ghost's shapefiles
+MAX_NAMES = 8                  # names read from one grass ghost's shapefiles
+MAX_SHAPE_NAMES = 32           # names kept from one shape ghost's shapefiles (the rest are cut off the list)
+MAX_SHAPE_ROWS = 4096          # shape copies held over all ghosts: the cap of the shape ghosts' own set (nearest cells win)
+MAX_REPLICA_SHAPES = 8         # distinct shape files the replicators may name over ALL ghosts, first come (like MAX_COVER_TEXTURES)
+MAX_SHAPE_SCALE = 64.0         # a copy's scale on any axis is clamped to this magnitude (the wire allows 1e6)
+UNUSABLE_SHAPE = "_"           # stands in for a shape name that must not be asked for (keeps list positions)
 SHAPEFILES_MAX = 1024          # characters of shapefiles kept
 STEP_BUDGET = DEFAULT_STEP_BUDGET   # placement units per frame while filling (a new ghost, new terrain, a jump)
 STEADY_BUDGET = MIN_STEP_BUDGET     # ... and after a step that finished with work to spare (a standing or slowly walking player)
@@ -59,9 +71,11 @@ INVALIDATE_MAX_WAIT_S = 2.0    # ... or after changes kept coming for this long
 #: Floats per instance in the rows a :class:`SlotStore` holds: x, y, z, scale x, scale y, yaw, fade end.
 ROW = 7
 #: Rows per chunk of a slot store: a cell's pieces take whole chunks, so at most CHUNK - 1 padding rows per cell.
-CHUNK = 8
+#: One row (no tail padding) since 2026-12-04: at 8 every cell's tail was drawn as zero-scale instances, 10 % to 78 %
+#: more instances than pieces by the cell's count (9 a cell: 1521 pieces drew 2704 instances).
+CHUNK = 1
 CHUNK_FLOATS = CHUNK * ROW
-MIN_CHUNKS = 64
+MIN_CHUNKS = 512
 _PAD_ROW = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)      # zero scale: draws nothing, no division by zero in the shader
 _PAD_CHUNK = array("f", _PAD_ROW * CHUNK)
 
@@ -143,6 +157,33 @@ def _names(state: ReplicatorState) -> List[str]:
     return out
 
 
+def _shape_list(state: ReplicatorState) -> List[str]:
+    """The shape names of a shape ghost: at most :data:`MAX_SHAPE_NAMES`, list positions kept (a copy's shape is
+    an index into the list), an unusable name as :data:`UNUSABLE_SHAPE`."""
+    return [raw if sanitize.usable_asset_name(raw) else UNUSABLE_SHAPE
+            for raw in split_names(state.shape_files)[:MAX_SHAPE_NAMES]]
+
+
+def _finite(v: float, default: float = 0.0) -> float:
+    return v if isinstance(v, (int, float)) and math.isfinite(v) else default
+
+
+def shape_row(inst: Any) -> Optional[Tuple[Any, ...]]:
+    """One library shape copy as the row the renderer draws: ``(name, x, y, z, turn x, y, z in degrees,
+    scale x, y, z)``. A position that is not finite is refused (None). A turn that is not finite is 0. A scale
+    with a non-finite axis becomes (0, 0, 0), which means unit scale; otherwise each axis is clamped to
+    :data:`MAX_SHAPE_SCALE` in magnitude."""
+    x, y, z = inst.x, inst.y, inst.z
+    if not (isinstance(inst.shape, str) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x, y, z))):
+        return None
+    turn = tuple(_finite(v) for v in inst.rotate)
+    sc = tuple(inst.scale)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in sc):
+        sc = (0.0, 0.0, 0.0)
+    sc = tuple(max(-MAX_SHAPE_SCALE, min(MAX_SHAPE_SCALE, float(v))) for v in sc)
+    return (inst.shape, float(x), float(y), float(z), *turn, *sc)
+
+
 class SlotStore:
     """The rows of one texture slot: ``data`` is ``capacity`` chunks of :data:`CHUNK` rows, the free chunks and the
     tails of cells hold padding rows. ``dirty`` names the chunks changed since the renderer last wrote them;
@@ -181,13 +222,37 @@ class SlotStore:
         return c
 
     def _release(self, c: int) -> None:
-        self.data[c * CHUNK_FLOATS:(c + 1) * CHUNK_FLOATS] = _PAD_CHUNK
-        self.dirty.add(c)
-        self._free_set.add(c)
-        heapq.heappush(self._free, c)
+        self._release_many([c])
+
+    def _release_many(self, chunks: List[int]) -> None:
+        """Free chunks: padding rows written (one write per run of neighbours), marked dirty, put on the free list.
+        Nothing is held when ``high`` falls to 0, so the free list is cleared then; a list that is mostly stale
+        entries is rebuilt from the live ones."""
+        run = sorted(chunks)
+        i = 0
+        while i < len(run):
+            j = i
+            while j + 1 < len(run) and run[j + 1] == run[j] + 1:
+                j += 1
+            self.data[run[i] * CHUNK_FLOATS:(run[j] + 1) * CHUNK_FLOATS] = _PAD_CHUNK * (j - i + 1)
+            i = j + 1
+        self.dirty.update(run)
+        self._free_set.update(run)
+        if len(run) > 32:
+            self._free.extend(run)
+            heapq.heapify(self._free)
+        else:
+            for c in run:
+                heapq.heappush(self._free, c)
         while self.high and (self.high - 1) in self._free_set:
             self.high -= 1
             self._free_set.discard(self.high)
+        if not self.high:                                    # nothing is held: no chunk below is free-listed any more
+            self._free.clear()
+            self._free_set.clear()
+        elif len(self._free) > 4 * len(self._free_set) + 256:
+            self._free = list(self._free_set)
+            heapq.heapify(self._free)
 
     def put(self, key: CellKey, rows: "array[float]") -> None:
         """Set the rows of one cell (a flat array, :data:`ROW` floats per instance); none drops the cell."""
@@ -213,8 +278,7 @@ class SlotStore:
     def drop(self, key: CellKey) -> None:
         entry = self.cells.pop(key, None)
         if entry is not None:
-            for c in entry[0]:
-                self._release(c)
+            self._release_many(entry[0])
             self.used -= entry[1]
 
     def clear(self) -> None:
@@ -238,12 +302,25 @@ class Cover:
     def __init__(self, max_instances: int = MAX_REPLICAS) -> None:
         self._max_instances = max_instances
         self._natural = True
-        self._set = CoverSet(max_instances, origin_dead_spot=False)
+        self._set = CoverSet(max_instances, origin_dead_spot=False)                          # grass
+        self._shape_set = CoverSet(MAX_SHAPE_ROWS, origin_dead_spot=False, displace_far=True)   # shape copies
+        self._shape_rev = -1
+        self._turn = 0                                # which kind steps when the budget fits only one
+        self._grass_done = self._shapes_done = True    # the last step of each kind finished or waits at its cap
+        self._shape_admitted: Dict[str, None] = {}    # shape key -> None: the names the replicators may ask for
+        self.shape_names_refused = 0                  # distinct names over the cap now (not asked for)
+        self._near_key: Optional[Tuple[Any, ...]] = None    # nearest_shapes cache
+        self._near_rows: List[Tuple[Any, ...]] = []
         self._reps: Dict[int, Tuple[str, ReplicatorState, List[str]]] = {}
         self._live: set = set()                       # ghosts currently in the set (their texture is loaded)
         self._slot_of_key: Dict[str, int] = {}        # texture key -> slot, stable while any ghost names it
         self._slot_name: Dict[int, str] = {}          # slot -> a name the server gave (what gpu.texture takes)
         self._slots_of: Dict[int, List[int]] = {}     # ghost -> slot per name (-1: unusable or over the cap)
+        self._shape_cells: Dict[int, Dict[Tuple[int, int], Tuple[Tuple[Any, ...], ...]]] = {}   # ghost -> cell -> copies
+        self._shape_held = 0                          # copies over all ghosts
+        self._shape_loaded: Callable[[str], bool] = lambda name: False   # what the step in progress asks of a shape name
+        self.shape_revision = 0                       # bumped whenever a shape copy was added or dropped
+        self._shape_all: Optional[List[Tuple[Any, ...]]] = None          # every copy, rebuilt after a change
         self.slots: Dict[int, SlotStore] = {}         # slot -> its rows
         self._cursor: Dict[int, Tuple[int, Tuple[int, ...]]] = {}     # ghost -> (set revision read, its slots)
         self._ghost_cells: Dict[int, Dict[Tuple[int, int], Tuple[int, ...]]] = {}   # ghost -> cell -> slots used
@@ -281,7 +358,8 @@ class Cover:
         for index in list(self._live):                    # the set is rebuilt: its ghosts re-enter on the next step
             self._leave_set(index)
         self._set = CoverSet(self._max_instances, origin_dead_spot=not value)
-        self._set_rev = -1
+        self._shape_set = CoverSet(MAX_SHAPE_ROWS, origin_dead_spot=not value, displace_far=True)
+        self._set_rev = self._shape_rev = -1
         self._filling = True
 
     # -- the ghosts -----------------------------------------------------------
@@ -299,11 +377,17 @@ class Cover:
             return False
         copy = state.copy()
         copy.shape_files = sanitize.clean_text(copy.shape_files, SHAPEFILES_MAX)
-        names = _names(copy) if class_name in GRASS_CLASSES else []
+        if class_name == SHAPE_CLASS:
+            copy.shape_files = ",".join(_shape_list(copy))      # the list the placer reads: capped, no bad names
+            names: List[str] = []                               # a shape file is not a texture request
+        else:
+            names = _names(copy)
         self._reps[index] = (class_name, copy, names)
         self._assign_slots()
         if index in self._live:
-            self._set.update(index, class_name, copy)      # a changed placement field restarts its cells
+            self._set_of(class_name).update(index, class_name, copy,
+                                            self._shape_ready if class_name == SHAPE_CLASS else None)
+            # a changed placement field restarts its cells
             self._filling = True
         return True
 
@@ -317,11 +401,58 @@ class Cover:
         """Take a ghost out of the set and its rows out of the stores."""
         if index in self._live:
             self._set.remove(index)
+            self._shape_set.remove(index)
             self._live.discard(index)
         self._drop_ghost_cells(index)
         self._cursor.pop(index, None)
 
+    def _set_of(self, class_name: str) -> CoverSet:
+        return self._shape_set if class_name == SHAPE_CLASS else self._set
+
+    @staticmethod
+    def _shape_name_key(name: str) -> str:
+        return name.strip().lower()
+
+    def _shape_ready(self, name: str) -> bool:
+        """The placer's ``loaded`` for a shape ghost: the name is one we ask for (usable and within the
+        :data:`MAX_REPLICA_SHAPES` admitted names) and the renderer holds the shape. A name that is not admitted is
+        never looked up, so it cannot be requested from the server or crowd the renderer's shape store."""
+        return (name != UNUSABLE_SHAPE and self._shape_name_key(name) in self._shape_admitted
+                and bool(self._shape_loaded(name)))
+
+    @property
+    def shape_keys(self) -> Set[str]:
+        """The shape file keys the replicators may use now (the renderer keeps them out of its object-shape LRU)."""
+        return set(self._shape_admitted)
+
+    def _admit_shape_names(self) -> None:
+        """First come, first kept: a name stays admitted while any shape ghost lists it; at most
+        :data:`MAX_REPLICA_SHAPES` distinct names, the rest are counted in ``shape_names_refused``. Only a name the
+        renderer could load counts (:func:`pyreborn3d.collide.shape_key`: a shape file extension, a plain file name):
+        a name that can never load is refused at once, so it cannot hold one of the places."""
+        wanted: Dict[str, None] = {}
+        refused: Set[str] = set()                    # names that can never load
+        for index in sorted(self._reps):
+            cls, state, _n = self._reps[index]
+            if cls == SHAPE_CLASS:
+                for name in split_names(state.shape_files):
+                    if name != UNUSABLE_SHAPE:
+                        wanted.setdefault(self._shape_name_key(name), None)
+                        if not shape_key(name):
+                            refused.add(self._shape_name_key(name))
+        for key in [k for k in self._shape_admitted if k not in wanted]:
+            del self._shape_admitted[key]
+        for key in wanted:
+            if key not in refused and key not in self._shape_admitted and len(self._shape_admitted) < MAX_REPLICA_SHAPES:
+                self._shape_admitted[key] = None
+        self.shape_names_refused = len(wanted) - len(self._shape_admitted)
+
     def _drop_ghost_cells(self, index: int) -> None:
+        gone = self._shape_cells.pop(index, None)
+        if gone:
+            self._shape_held -= sum(len(rows) for rows in gone.values())
+            self._shape_all = None
+            self.shape_revision += 1
         for cell, slots in self._ghost_cells.pop(index, {}).items():
             for slot in slots:
                 store = self.slots.get(slot)
@@ -355,6 +486,7 @@ class Cover:
         if per_ghost != self._slots_of:
             self._force = True
         self._slots_of = per_ghost
+        self._admit_shape_names()
 
     @property
     def slot_names(self) -> List[str]:
@@ -375,13 +507,38 @@ class Cover:
 
     @property
     def shape_replicators(self) -> int:
-        """Shape replicators held but not drawn."""
+        """Shape replicator ghosts held."""
         return sum(1 for cls, _s, _n in self._reps.values() if cls == SHAPE_CLASS)
+
+    @property
+    def shape_copies(self) -> int:
+        """Shape copies held for drawing (over all shape ghosts)."""
+        return self._shape_held
+
+    def nearest_shapes(self, xy: Tuple[float, float], limit: int, max_distance: float) -> List[Tuple[Any, ...]]:
+        """The nearest ``limit`` shape copies within ``max_distance`` of ``xy`` (horizontal distance, a hard cut),
+        nearest first, as :func:`shape_row` rows. The work is bounded by :data:`MAX_SHAPE_ROWS`, and the answer is
+        kept while ``xy`` stays in the same cell and no copy was added or dropped (it is sorted from the first
+        point asked in that cell)."""
+        px, py = xy
+        if not (math.isfinite(px) and math.isfinite(py)) or limit <= 0:
+            return []
+        key = (math.floor(px / CELL), math.floor(py / CELL), limit, max_distance, self.shape_revision)
+        if key == self._near_key:
+            return self._near_rows
+        if self._shape_all is None:
+            self._shape_all = [row for cells in self._shape_cells.values() for rows in cells.values() for row in rows]
+        cut = max_distance * max_distance
+        near = [(d2, i) for i, row in enumerate(self._shape_all)
+                for d2 in (((row[1] - px) ** 2 + (row[2] - py) ** 2),) if d2 <= cut]
+        self._near_rows = [self._shape_all[i] for _d, i in heapq.nsmallest(limit, near)]
+        self._near_key = key
+        return self._near_rows
 
     @property
     def instances(self) -> int:
         """Instances the placers hold (drawn or not)."""
-        return self._set.total
+        return self._set.total + self._shape_set.total
 
     @property
     def drawn(self) -> int:
@@ -397,11 +554,12 @@ class Cover:
 
     def _sync_live(self, loaded: Callable[[str], bool]) -> None:
         for index, (cls, state, names) in self._reps.items():
-            if cls not in GRASS_CLASSES:
-                continue                                  # shapes are never placed
-            ready = any(loaded(n) for n in names if n)
+            if cls in GRASS_CLASSES:
+                ready = any(loaded(n) for n in names if n)
+            else:
+                ready = any(self._shape_ready(n) for n in split_names(state.shape_files))
             if ready and index not in self._live:
-                self._set.update(index, cls, state)
+                self._set_of(cls).update(index, cls, state, self._shape_ready if cls == SHAPE_CLASS else None)
                 self._live.add(index)
                 self._filling = True
             elif not ready and index in self._live:
@@ -418,31 +576,64 @@ class Cover:
                 now - self._seen_at >= INVALIDATE_QUIET_S or now - self._pending_since >= INVALIDATE_MAX_WAIT_S):
             self._terrain_rev = self._seen_rev
             self._set.invalidate()
+            self._shape_set.invalidate()
             self._filling = True
             self.restarts += 1
 
     def step(self, control: Tuple[float, float, float], terrain: Any, loaded: Callable[[str], bool],
-             now: Optional[float] = None) -> int:
-        """One frame: bring the live ghosts in line with the loaded textures, restart on new terrain, do one
-        bounded placement step, apply the cells that changed to the slot stores. Returns the work the step did
-        (library units)."""
+             now: Optional[float] = None, shape_loaded: Optional[Callable[[str], bool]] = None) -> int:
+        """One frame: bring the live ghosts in line with the loaded textures (grass) and shapes (``shape_loaded``,
+        else ``loaded``), restart on new terrain, do one bounded placement step shared by both kinds, apply the
+        cells that changed to the slot stores and shape cells. Returns the work the step did (library units)."""
         now = time.monotonic() if now is None else now
+        self._shape_loaded = shape_loaded if shape_loaded is not None else loaded
         self._sync_live(loaded)
         self._terrain_restart(terrain, now)
         work = 0
-        if len(self._set):
+        if len(self._set) or len(self._shape_set):
             began = time.perf_counter()
             self._ground = terrain_ground(terrain)
-            report = self._set.step(control, self._ground, STEP_BUDGET if self._filling else STEADY_BUDGET)
-            self._filling = not (report.finished or report.capped)     # out of budget and not capped: keep the full one
+            budget = STEP_BUDGET if self._filling else STEADY_BUDGET
+            grass, shapes = len(self._set) > 0, len(self._shape_set) > 0
+            if not grass:
+                self._grass_done = True                   # nothing of that kind any more: it does not keep the full budget
+            if not shapes:
+                self._shapes_done = True
+            reserve = max(MIN_STEP_BUDGET, budget // 4)
+            order = []                                    # (set, its flag name, its budget) in step order
+            if grass and shapes:
+                if budget < 2 * MIN_STEP_BUDGET:          # the library's minimum step is all the budget: take turns
+                    self._turn ^= 1
+                    order = [(self._set, "_grass_done") if self._turn == 0 else (self._shape_set, "_shapes_done")]
+                elif self._grass_done != self._shapes_done:     # one kind is idle: it steps first on its reserve, the other gets the rest
+                    idle = (self._set, "_grass_done") if self._grass_done else (self._shape_set, "_shapes_done")
+                    busy = (self._shape_set, "_shapes_done") if self._grass_done else (self._set, "_grass_done")
+                    order = [idle, busy]
+                else:                                     # both busy or both idle: grass first, shapes keep a reserve
+                    order = [(self._set, "_grass_done"), (self._shape_set, "_shapes_done")]
+            elif grass:
+                order = [(self._set, "_grass_done")]
+            elif shapes:
+                order = [(self._shape_set, "_shapes_done")]
+            for n, (cover_set, flag) in enumerate(order):
+                if len(order) == 1:
+                    share = budget
+                elif n == 0:
+                    share = budget - reserve if cover_set is self._set and self._grass_done == self._shapes_done else reserve
+                else:
+                    share = budget - work
+                report = cover_set.step(control, self._ground, share)
+                work += report.work
+                setattr(self, flag, report.finished or report.capped)
+            done = self._grass_done and self._shapes_done
+            self._filling = not done                      # out of budget and not capped: keep the full one
             self.last_step_s = time.perf_counter() - began
             self.max_step_s = max(self.max_step_s, self.last_step_s)
-            work = report.work
         else:
             self.last_step_s = 0.0
         self.last_work = work
-        if self._force or self._set.revision != self._set_rev:
-            if not len(self._set):
+        if self._force or self._set.revision != self._set_rev or self._shape_set.revision != self._shape_rev:
+            if not (len(self._set) or len(self._shape_set)):
                 self._ground = terrain_ground(terrain)
             self._apply()
         return work
@@ -462,6 +653,7 @@ class Cover:
                 self._leave_set(index)
                 self._assign_slots()
         self._set_rev = self._set.revision
+        self._shape_rev = self._shape_set.revision
         self.last_apply_s = time.perf_counter() - began
         self.max_apply_s = max(self.max_apply_s, self.last_apply_s)
 
@@ -469,7 +661,10 @@ class Cover:
         slots = tuple(self._slots_of.get(index, ()))
         cur = self._cursor.get(index)
         since = cur[0] if cur is not None and cur[1] == slots else 0       # new slots: read the ghost afresh
-        ch = self._set.changed(index, since)
+        ch = self._set_of(rep[0]).changed(index, since)
+        if rep[0] == SHAPE_CLASS:
+            self._apply_shape_ghost(index, ch)
+            return
         if ch.full:
             self._drop_ghost_cells(index)
         cells = self._ghost_cells.setdefault(index, {})
@@ -516,6 +711,30 @@ class Cover:
             self.revision += 1
         self._cursor[index] = (ch.revision, slots)
 
+    def _apply_shape_ghost(self, index: int, ch: Any) -> None:
+        if ch.full:
+            self._drop_ghost_cells(index)
+        cells = self._shape_cells.setdefault(index, {})
+        for cell in ch.dropped:
+            old = cells.pop(cell, None)
+            if old is not None:
+                self._shape_held -= len(old)
+        for cell, items in ch.added.items():
+            old = cells.pop(cell, None)
+            if old is not None:
+                self._shape_held -= len(old)
+            rows = tuple(r for r in map(shape_row, items) if r is not None)
+            if not rows:
+                continue
+            cells[cell] = rows
+            self._shape_held += len(rows)
+            self.cells_applied += 1
+        if ch.added or ch.dropped or ch.full:
+            self._shape_all = None
+            self.shape_revision += 1
+            self.revision += 1
+        self._cursor[index] = (ch.revision, ())
+
     def _drop_cell(self, index: int, cell: Tuple[int, int], cells: Dict[Tuple[int, int], Tuple[int, ...]]) -> None:
         for slot in cells.pop(cell, ()):
             store = self.slots.get(slot)
@@ -527,5 +746,6 @@ class Cover:
         """One line for the HUD: how much cover there is and what the last step cost."""
         shapes = self.shape_replicators
         return "cover %d pieces (%d drawn) in %d grass ghosts%s   step %d units %.2f ms" % (
-            self.instances, self.drawn, self.replicators - shapes,
-            ", %d shape ghosts not drawn" % shapes if shapes else "", self.last_work, self.last_step_s * 1000.0)
+            self.instances, self.drawn + self._shape_held, self.replicators - shapes,
+            ", %d shape ghosts (%d copies)" % (shapes, self._shape_held) if shapes else "", self.last_work,
+            self.last_step_s * 1000.0)
